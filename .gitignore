@@ -1,15 +1,9 @@
-# Logs y respaldos locales
 *.log
 *.bak
 *.bak.*
-
-# Secretos y credenciales (deja comentado nextdns.conf solo si tu repo es PRIVADO)
-#secrets/nextdns.conf
 *.env
 .env.*
 !*example
-
-# Sesiones y cookies de CLI
 **/cookies*.txt
 **/session-*
 **/archive.txt

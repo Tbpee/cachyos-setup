@@ -1,0 +1,1553 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Automated Post-Install Script for CachyOS (GNOME - English USA)
+# Repo: https://github.com/Tbpee/cachyos-setup
+# Reference hardware: Ryzen 5 5600 | RX 6600 (ROCm) | 32 GB DDR4 RAM
+#
+# Run as your regular user (DO NOT use sudo) inside an active GNOME session.
+# Optional non-interactive UUID: STORAGE_UUID=XXXX ./post_install_cachyos.sh
+# Error/warning log: ~/Documents/Logs/post_install_errors_YYYYMMDD_HHMMSS.log
+# =============================================================================
+
+set -uo pipefail
+
+# ---------------------------
+# CONFIGURABLE VARIABLES
+# ---------------------------
+REPO_URL="https://github.com/Tbpee/cachyos-setup.git"
+STORAGE_UUID="${STORAGE_UUID:-}"   # Leave empty for Option B (env var or interactive prompt)
+STORAGE_MOUNT="/mnt/Almacenamiento"
+NEXTDNS_FILE="$STORAGE_MOUNT/nextdns"
+
+# Local network (/24, gateway 192.168.100.1)
+STATIC_IP="192.168.100.99"
+STATIC_PREFIX="24"
+STATIC_GATEWAY="192.168.100.1"
+LAN_SUBNET="192.168.100.0/24"
+
+# Night Light color temperature (2700 K: balanced circadian comfort & color accuracy)
+NIGHT_LIGHT_TEMP="2700"
+
+# Official pacman packages (cachyos / core / extra / multilib)
+# - mangohud is pulled automatically as a dependency of goverlay.
+# - nvtop is pulled automatically as a dependency of mission-center.
+# - opencode is pulled automatically as a dependency of opencode-desktop.
+PACMAN_PACKAGES=(
+    # Base & maintenance utilities
+    base-devel
+    git
+    curl
+    ncdu
+    pacman-contrib                      # Provides paccache & pacdiff (used by update-all)
+    tealdeer                            # Fast Rust tldr client
+    fwupd                               # UEFI/NVMe firmware update checker (fwupdmgr)
+    nautilus-python
+    papirus-icon-theme
+    fuse2
+
+    # Fonts from extra
+    ttf-roboto
+    ttf-montserrat
+
+    # GTK / menus / archives / system tools / official GNOME extensions
+    appmenu-gtk-module
+    libdbusmenu-glib
+    android-tools
+    unrar
+    gparted
+    bleachbit
+    gnome-calculator
+    gnome-text-editor
+    gnome-tweaks
+    extension-manager
+    gnome-shell-extension-appindicator  # AppIndicator / KStatusNotifierItem (extra)
+    mission-center
+    loupe
+    ptyxis
+    malcontent                          # App permission controls in Settings -> Applications
+
+    # Gaming (without cachyos-gaming-applications to stay minimal)
+    cachyos-gaming-meta
+    gamescope
+    goverlay
+    heroic-games-launcher-bin
+    lib32-mangohud
+    steam
+    gamemode
+    lib32-gamemode
+
+    # Multimedia & design
+    ffmpeg
+    gst-plugins-base
+    gst-plugins-good
+    gst-plugins-bad
+    gst-plugins-ugly
+    gst-libav
+    celluloid
+    krita
+    qbittorrent
+
+    # Development / Containers / AI / ROCm
+    docker
+    docker-compose
+    docker-buildx
+    python-pip
+    jdk-openjdk
+    rocm-hip-sdk
+    rocm-opencl-sdk
+    uv
+    zed
+    opencode-desktop
+
+    # Browsers & office (cachyos & extra repos)
+    firefox
+    brave-bin
+    euro-office-bin
+)
+
+# Official upstream-maintained AUR packages
+AUR_OFFICIAL_PACKAGES=(
+    dopamine-official   # Maintained by digimezzo (Dopamine author)
+    zapfast-bin         # Maintained by crmne (ZapFast author)
+)
+
+# Community-maintained AUR packages (no pacman, Flatpak, or AppImage alternative)
+AUR_COMMUNITY_PACKAGES=(
+    gnome-shell-extension-gsconnect  # GSConnect (GNOME 46-51)
+    ttf-comfortaa                    # Comfortaa font
+    ttf-ms-fonts                     # Arial, Arial Black, Comic Sans MS, Georgia, Impact, Times New Roman, Trebuchet, Verdana
+    ttf-vista-fonts                  # Calibri (fetched from PowerPoint Viewer archive)
+)
+
+# GNOME Shell extension UUIDs to enable automatically
+GNOME_EXTENSIONS_ENABLE=(
+    "appindicatorsupport@rgcjonas.gmail.com"
+    "gsconnect@andyholmes.github.io"
+)
+
+# Flatpak applications (Flathub)
+FLATPAK_PACKAGES=(
+    com.vysp3r.ProtonPlus
+    it.mijorus.gearlever
+    org.gnome.gitlab.somas.Apostrophe
+)
+
+# Non-vital bloatware packages removed unattended (pacman -Rns).
+# Order matters to release reverse dependencies cleanly (e.g., sushi -> papers).
+# KEPT: flatpak (--asexplicit), malcontent, gst-plugins-base, gnome-text-editor,
+# orca, nano, vim, Btrfs tooling, hwloc (ROCm), cups-pk-helper (gnome-control-center),
+# libcups, and avahi.
+BLOAT_PACKAGES=(
+    # CachyOS GUI / redundant / other shell configs / micro
+    cachyos-hello
+    cachyos-kernel-manager
+    cachyos-packageinstaller
+    cachy-update
+    shelly
+    octopi
+    cachyos-wallpapers
+    cachyos-benchmarker
+    cachyos-alacritty-config
+    cachyos-fish-config
+    cachyos-zsh-config
+    cachyos-micro-settings
+    micro
+
+    # Alternative terminals (replaced by ptyxis)
+    alacritty
+    kitty
+    gnome-console
+    gnome-terminal
+
+    # Redundant system monitors (replaced by mission-center)
+    resources
+    gnome-system-monitor
+
+    # Nautilus quick-previewer & PDF readers (sushi must precede papers)
+    sushi
+    papers
+    evince
+
+    # Printing stack (leaves to daemon; excludes cups-pk-helper)
+    cups-pdf
+    system-config-printer
+    hplip
+    gutenprint
+    cups-filters
+    cups
+
+    # Chosen GNOME / system utilities to remove
+    meld
+    gnome-power-manager
+    decibels
+    baobab
+    file-roller
+    gnome-disk-utility
+    gnome-clocks
+    gnome-characters
+    gnome-font-viewer
+    gnome-logs
+    gnome-user-docs
+    rygel
+    gnome-remote-desktop
+    gnome-user-share
+
+    # Other non-essential / replaced GNOME & media apps
+    gnome-software
+    gedit
+    epiphany
+    totem
+    showtime
+    eog
+    gnome-music
+    gnome-tour
+    gnome-maps
+    gnome-weather
+    gnome-contacts
+    gnome-calendar
+    gnome-connections
+    simple-scan
+    cheese
+    snapshot
+    yelp
+    gnome-nettool
+    gnome-screenshot
+    vlc-plugins-all
+    vlc
+)
+
+# Noisy .desktop launchers from required packages to hide (NoDisplay=true)
+# via persistent overrides in ~/.local/share/applications/.
+HIDDEN_DESKTOP_FILES=(
+    cmake-gui.desktop               # cmake -> rocm-cmake -> rocm-hip-sdk
+    lstopo.desktop                  # hwloc -> openmpi -> rocalution -> rocm-hip-sdk
+    jconsole-java-openjdk.desktop   # jdk-openjdk
+    jshell-java-openjdk.desktop     # jdk-openjdk
+    qv4l2.desktop                   # v4l-utils -> ffmpeg / gst-plugins-good
+    qvidcap.desktop                 # v4l-utils -> ffmpeg / gst-plugins-good
+    vkcube.desktop                  # vulkan-tools -> zed / goverlay
+    vkcubepp.desktop                # vulkan-tools -> zed / goverlay
+)
+
+# ---------------------------
+# GLOBAL STATE & LOGGING
+# ---------------------------
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+CURRENT_STEP="Initialization"
+ERROR_COUNT=0
+WARN_COUNT=0
+LOG_DIR="$HOME/Documents/Logs"
+ERROR_LOG="$LOG_DIR/post_install_errors_$(date +%Y%m%d_%H%M%S).log"
+LOG_INITIALIZED=false
+SUDO_KEEPALIVE_PID=""
+REPO_DIR=""
+TMP_REPO_DIR=""
+CLONED_TEMP_REPO=false
+SCRIPT_START="$(date '+%Y-%m-%d %H:%M:%S')"
+
+info() { printf "${BLUE}[INFO]${NC} %s\n" "$*"; }
+ok()   { printf "${GREEN}[ OK ]${NC} %s\n" "$*"; }
+warn() { printf "${YELLOW}[WARN]${NC} %s\n" "$*"; }
+err()  { printf "${RED}[ERR ]${NC} %s\n" "$*" >&2; }
+
+section() {
+    CURRENT_STEP="$*"
+    printf "\n${BLUE}============================================================${NC}\n"
+    printf "${BLUE}  %s${NC}\n" "$*"
+    printf "${BLUE}============================================================${NC}\n"
+}
+
+init_error_log() {
+    if mkdir -p "$LOG_DIR" 2>/dev/null; then
+        cat <<EOF > "$ERROR_LOG"
+================================================================================
+  ERROR & WARNING LOG - CACHYOS POST-INSTALL
+  Started: $SCRIPT_START
+  User:    $USER
+  Host:    $(hostname 2>/dev/null || echo "unknown")
+  Repo:    $REPO_URL
+================================================================================
+
+EOF
+        LOG_INITIALIZED=true
+    else
+        warn "Could not create $LOG_DIR for the error log."
+    fi
+}
+
+log_issue() {
+    local severity="$1"
+    local action="$2"
+    local rc="$3"
+    local explanation="$4"
+    local fix_hint="$5"
+    local detail="${6:-}"
+
+    if [[ "$severity" == "WARN" ]]; then
+        ((WARN_COUNT++))
+        warn "$explanation"
+    else
+        ((ERROR_COUNT++))
+        err "$explanation"
+    fi
+
+    if [[ "$LOG_INITIALIZED" == true ]]; then
+        {
+            printf "--------------------------------------------------------------------------------\n"
+            printf "[%s] [%s] Step: %s\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$severity" "$CURRENT_STEP"
+            printf "Action / Command: %s\n" "$action"
+            printf "Exit code:        %s\n" "$rc"
+            printf "What happened:    %s\n" "$explanation"
+            printf "How to fix:       %s\n" "$fix_hint"
+            if [[ -n "$detail" ]]; then
+                printf "Captured stderr (last lines):\n"
+                printf "%s\n" "$detail" | sed 's/^/    /'
+            fi
+            printf "\n"
+        } >> "$ERROR_LOG"
+    fi
+}
+
+run_logged() {
+    local severity="$1"
+    local explanation="$2"
+    local fix_hint="$3"
+    shift 3
+
+    local err_tmp rc detail=""
+    err_tmp="$(mktemp)"
+    "$@" 2>"$err_tmp"
+    rc=$?
+
+    if [[ -s "$err_tmp" ]]; then
+        cat "$err_tmp" >&2
+    fi
+
+    if [[ "$rc" -ne 0 ]]; then
+        [[ -s "$err_tmp" ]] && detail="$(tail -n 30 "$err_tmp")"
+        log_issue "$severity" "$*" "$rc" "$explanation" "$fix_hint" "$detail"
+    fi
+
+    rm -f "$err_tmp"
+    return "$rc"
+}
+
+write_log_summary() {
+    local final_rc="$1"
+    if [[ "$LOG_INITIALIZED" == true ]]; then
+        {
+            printf "================================================================================\n"
+            printf "  LOG SUMMARY\n"
+            printf "  Finished:       %s\n" "$(date '+%Y-%m-%d %H:%M:%S')"
+            printf "  Final code:     %s\n" "$final_rc"
+            printf "  Total errors:   %s\n" "$ERROR_COUNT"
+            printf "  Total warnings: %s\n" "$WARN_COUNT"
+            if [[ "$ERROR_COUNT" -eq 0 && "$WARN_COUNT" -eq 0 && "$final_rc" -eq 0 ]]; then
+                printf "  Status:         Completed with zero errors and zero warnings.\n"
+            elif [[ "$final_rc" -ne 0 ]]; then
+                printf "  Status:         Script exited early before completion (see entries above).\n"
+            else
+                printf "  Status:         Finished with issues (see entries above).\n"
+            fi
+            printf "================================================================================\n"
+        } >> "$ERROR_LOG"
+    fi
+}
+
+cleanup_and_finish() {
+    local final_rc=$?
+    [[ -n "$SUDO_KEEPALIVE_PID" ]] && kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    if [[ "$CLONED_TEMP_REPO" == true && -n "$TMP_REPO_DIR" && -d "$TMP_REPO_DIR" ]]; then
+        rm -rf "$TMP_REPO_DIR" 2>/dev/null || true
+    fi
+    write_log_summary "$final_rc"
+    if [[ "$LOG_INITIALIZED" == true ]]; then
+        printf "\n${BLUE}[LOG ]${NC} Report saved to: %s (errors: %s, warnings: %s)\n" \
+            "$ERROR_LOG" "$ERROR_COUNT" "$WARN_COUNT"
+    fi
+}
+trap cleanup_and_finish EXIT
+
+ensure_repo() {
+    if [[ -n "$REPO_DIR" && -d "$REPO_DIR/config" && -d "$REPO_DIR/scripts" ]]; then
+        return 0
+    fi
+
+    if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+        local candidate_root
+        candidate_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+        if [[ -d "$candidate_root/config" && -d "$candidate_root/scripts" ]]; then
+            REPO_DIR="$candidate_root"
+            ok "Using local repository checkout: $REPO_DIR"
+            return 0
+        fi
+    fi
+
+    if ! command -v git >/dev/null 2>&1; then
+        log_issue "ERROR" "command -v git" "1" \
+            "git is not available, so $REPO_URL could not be cloned." \
+            "Install git with 'sudo pacman -S git' and re-run the script."
+        return 1
+    fi
+
+    TMP_REPO_DIR="$(mktemp -d)"
+    CLONED_TEMP_REPO=true
+    info "Cloning $REPO_URL ..."
+    if run_logged "ERROR" \
+        "Failed to clone $REPO_URL." \
+        "Check your internet connection and verify the repo URL is public and reachable." \
+        git clone --depth 1 "$REPO_URL" "$TMP_REPO_DIR"; then
+        REPO_DIR="$TMP_REPO_DIR"
+        ok "Repository cloned temporarily to $REPO_DIR."
+        return 0
+    fi
+
+    REPO_DIR=""
+    return 1
+}
+
+# ---------------------------
+# PRE-FLIGHT CHECKS
+# ---------------------------
+if [[ "$EUID" -eq 0 ]]; then
+    err "DO NOT run this script as root or with sudo."
+    err "Run it as your regular user: ./$(basename "$0")"
+    exit 1
+fi
+
+init_error_log
+
+USER_NAME="$USER"
+USER_UID="$(id -u)"
+USER_GID="$(id -g)"
+
+info "Requesting sudo privileges for system tasks..."
+if ! sudo -v; then
+    log_issue "ERROR" "sudo -v" "$?" \
+        "Could not acquire sudo privileges (wrong password, cancelled, or missing sudoers permission)." \
+        "Re-run the script and enter your password correctly; check with: groups"
+    exit 1
+fi
+
+while true; do sudo -n true; sleep 50; kill -0 "$$" 2>/dev/null || exit; done &
+SUDO_KEEPALIVE_PID=$!
+
+# ---------------------------
+# 1. SET BASH AS DEFAULT LOGIN SHELL
+# ---------------------------
+section "1. Set bash as permanent default login shell"
+BASH_PATH="/usr/bin/bash"
+[[ -x "$BASH_PATH" ]] || BASH_PATH="$(command -v bash)"
+
+if ! grep -qx "$BASH_PATH" /etc/shells; then
+    if run_logged "ERROR" \
+        "Could not add $BASH_PATH to /etc/shells." \
+        "Check file permissions or add it manually: echo '$BASH_PATH' | sudo tee -a /etc/shells" \
+        bash -c "echo '$BASH_PATH' | sudo tee -a /etc/shells >/dev/null"; then
+        ok "Added $BASH_PATH to /etc/shells."
+    fi
+fi
+
+CURRENT_LOGIN_SHELL="$(getent passwd "$USER_NAME" | cut -d: -f7)"
+if [[ "$CURRENT_LOGIN_SHELL" != "$BASH_PATH" && "$CURRENT_LOGIN_SHELL" != "/bin/bash" ]]; then
+    if run_logged "ERROR" \
+        "chsh failed to change the login shell of '$USER_NAME' to '$BASH_PATH'." \
+        "Ensure '$BASH_PATH' is listed in /etc/shells and run: sudo chsh -s $BASH_PATH $USER_NAME" \
+        sudo chsh -s "$BASH_PATH" "$USER_NAME"; then
+        ok "Login shell changed to $BASH_PATH (full effect after reboot)."
+    fi
+else
+    ok "Login shell is already bash ($CURRENT_LOGIN_SHELL)."
+fi
+
+# ---------------------------
+# 2. UPDATE SYSTEM
+# ---------------------------
+section "2. Update system (pacman -Syu)"
+sudo pacman -Syu
+RC=$?
+if [[ "$RC" -eq 0 ]]; then
+    ok "System updated."
+else
+    log_issue "ERROR" "sudo pacman -Syu" "$RC" \
+        "Full system upgrade failed; aborting to avoid a partial upgrade." \
+        "Common causes: offline network, stale /var/lib/pacman/db.lck, unreachable mirrors, or package conflict. Try 'sudo cachyos-rate-mirrors && sudo pacman -Syu'."
+    exit 1
+fi
+
+# ---------------------------
+# 3. INSTALL & VERIFY PARU
+# ---------------------------
+section "3. Install and verify paru"
+sudo pacman -S --needed base-devel git
+RC=$?
+if [[ "$RC" -ne 0 ]]; then
+    log_issue "ERROR" "sudo pacman -S --needed base-devel git" "$RC" \
+        "Failed to install 'base-devel' and 'git' required to build AUR packages." \
+        "Run 'sudo pacman -S --needed base-devel git' manually to inspect the exact error."
+    exit 1
+fi
+
+if ! command -v paru >/dev/null 2>&1; then
+    info "Installing paru from CachyOS repository..."
+    sudo pacman -S --needed paru
+    RC=$?
+    if [[ "$RC" -ne 0 ]]; then
+        log_issue "WARN" "sudo pacman -S --needed paru" "$RC" \
+            "Could not install paru from pacman; falling back to building from AUR." \
+            "Ignore this warning if the AUR fallback succeeds."
+        PARU_BUILD_DIR="$(mktemp -d)"
+        if run_logged "ERROR" \
+            "Could not clone paru from aur.archlinux.org." \
+            "Verify network connectivity to AUR and retry: git clone https://aur.archlinux.org/paru.git" \
+            git clone https://aur.archlinux.org/paru.git "$PARU_BUILD_DIR/paru"; then
+            if ! (cd "$PARU_BUILD_DIR/paru" && makepkg -si); then
+                log_issue "ERROR" "makepkg -si (paru)" "$?" \
+                    "Failed to build/install paru from AUR." \
+                    "Check rust/cargo dependencies and run 'makepkg -si' inside a clone of https://aur.archlinux.org/paru.git."
+            fi
+        fi
+        rm -rf "$PARU_BUILD_DIR"
+    fi
+fi
+
+if command -v paru >/dev/null 2>&1 && paru --version >/dev/null 2>&1; then
+    ok "paru is ready: $(paru --version | head -n 1)"
+else
+    log_issue "ERROR" "paru --version" "1" \
+        "paru is missing or failed to run (possible libalpm mismatch after pacman upgrade)." \
+        "Rebuild paru from AUR or install it with 'sudo pacman -S paru'."
+    exit 1
+fi
+
+# ---------------------------
+# 4. CONFIGURE /etc/fstab & MOUNT NTFS STORAGE (OPTION B)
+# ---------------------------
+section "4. Configure /etc/fstab and mount NTFS storage partition"
+STORAGE_MOUNTED=false
+
+if [[ -z "$STORAGE_UUID" ]]; then
+    if [[ -t 0 ]]; then
+        info "Available block devices and UUIDs (lsblk -f):"
+        lsblk -f
+        printf "\n"
+        read -r -p "Enter the NTFS partition UUID to mount at $STORAGE_MOUNT (leave empty to skip): " STORAGE_UUID
+        # Strip leading/trailing whitespace
+        STORAGE_UUID="$(printf "%s" "$STORAGE_UUID" | xargs)"
+    else
+        log_issue "WARN" "STORAGE_UUID prompt" "1" \
+            "STORAGE_UUID is empty and stdin is non-interactive; skipping /mnt/Almacenamiento mount and NextDNS file lookup." \
+            "Re-run interactively or pass: STORAGE_UUID=<YOUR_UUID> ./post_install_cachyos.sh"
+    fi
+fi
+
+if [[ -n "$STORAGE_UUID" && ! "$STORAGE_UUID" =~ ^[A-Za-z0-9-]+$ ]]; then
+    log_issue "ERROR" "Validate STORAGE_UUID" "1" \
+        "Invalid UUID format provided: '$STORAGE_UUID'." \
+        "Copy the exact UUID shown by 'lsblk -f' (letters, digits, and hyphens only)."
+    STORAGE_UUID=""
+fi
+
+if [[ -n "$STORAGE_UUID" ]]; then
+    if ! sudo blkid -U "$STORAGE_UUID" >/dev/null 2>&1; then
+        log_issue "WARN" "blkid -U $STORAGE_UUID" "1" \
+            "UUID '$STORAGE_UUID' was not detected by blkid right now. Adding to /etc/fstab with 'nofail'." \
+            "Verify the partition is connected and check its UUID with: lsblk -f"
+    fi
+
+    run_logged "ERROR" \
+        "Could not create mount point $STORAGE_MOUNT." \
+        "Check /mnt permissions or run: sudo mkdir -p $STORAGE_MOUNT" \
+        sudo mkdir -p "$STORAGE_MOUNT"
+
+    FSTAB_LINE="UUID=${STORAGE_UUID} ${STORAGE_MOUNT} ntfs3 rw,uid=${USER_UID},gid=${USER_GID},umask=000,iocharset=utf8,exec,nofail,x-gvfs-show 0 0"
+
+    if grep -qE "^[[:space:]]*UUID=${STORAGE_UUID}[[:space:]]" /etc/fstab; then
+        ok "UUID=${STORAGE_UUID} already exists in /etc/fstab."
+    else
+        sudo cp /etc/fstab "/etc/fstab.bak.$(date +%Y%m%d_%H%M%S)"
+        if run_logged "ERROR" \
+            "Could not append the NTFS entry to /etc/fstab." \
+            "Check /etc/fstab.bak.* and sudo write permissions." \
+            bash -c "printf '\n# Storage NTFS partition\n%s\n' '$FSTAB_LINE' | sudo tee -a /etc/fstab >/dev/null"; then
+            ok "Entry added to /etc/fstab."
+        fi
+    fi
+
+    run_logged "WARN" \
+        "systemctl daemon-reload returned an error after editing /etc/fstab." \
+        "Validate syntax with: sudo findmnt --verify --verbose" \
+        sudo systemctl daemon-reload
+
+    run_logged "WARN" \
+        "mount -a failed to mount one or more entries (possible dirty NTFS volume or disconnected drive)." \
+        "Inspect with 'sudo journalctl -xe' and 'lsblk -f'. If dual-booting Windows, disable Fast Startup and shut down Windows fully." \
+        sudo mount -a
+
+    if mountpoint -q "$STORAGE_MOUNT"; then
+        MOUNT_OPTS="$(findmnt -no OPTIONS "$STORAGE_MOUNT")"
+        if [[ "$MOUNT_OPTS" =~ (^|,)rw(,|$) ]]; then
+            ok "Partition mounted at $STORAGE_MOUNT with read/write ($MOUNT_OPTS)."
+            STORAGE_MOUNTED=true
+        else
+            log_issue "WARN" "findmnt -no OPTIONS $STORAGE_MOUNT" "1" \
+                "NTFS partition mounted read-only ($MOUNT_OPTS), usually caused by Windows Fast Startup/hibernation." \
+                "Disable Windows Fast Startup, shut down completely, and reboot into CachyOS."
+        fi
+    else
+        log_issue "ERROR" "mountpoint -q $STORAGE_MOUNT" "1" \
+            "Partition UUID=$STORAGE_UUID is NOT mounted at $STORAGE_MOUNT." \
+            "Verify the UUID with 'lsblk -f', check ntfs3 with 'lsmod | grep ntfs3', and test 'sudo mount -v $STORAGE_MOUNT'."
+    fi
+else
+    info "Skipping /mnt/Almacenamiento mount (no UUID provided)."
+fi
+
+# ---------------------------
+# 5. INSTALL & VERIFY FLATPAK
+# ---------------------------
+section "5. Install and verify Flatpak + Flathub"
+sudo pacman -S --needed flatpak
+RC=$?
+if [[ "$RC" -ne 0 ]]; then
+    log_issue "ERROR" "sudo pacman -S --needed flatpak" "$RC" \
+        "Failed to install Flatpak." \
+        "Run 'sudo pacman -S --needed flatpak' manually to see the exact error."
+fi
+
+# CRITICAL: If flatpak was preinstalled as a dependency of 'malcontent',
+# --needed keeps it as --asdeps unless explicitly marked here.
+if pacman -Qq flatpak >/dev/null 2>&1; then
+    run_logged "ERROR" \
+        "Could not mark 'flatpak' as explicitly installed (--asexplicit)." \
+        "Run manually: sudo pacman -D --asexplicit flatpak" \
+        sudo pacman -D --asexplicit flatpak
+fi
+
+if command -v flatpak >/dev/null 2>&1; then
+    run_logged "ERROR" \
+        "Failed to add Flathub remote to Flatpak." \
+        "Check connectivity to dl.flathub.org and run: flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo" \
+        flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+
+    if flatpak remotes --columns=name | grep -qx "flathub"; then
+        ok "Flatpak ready ($(flatpak --version)) with Flathub enabled and protected (--asexplicit)."
+    else
+        log_issue "ERROR" "flatpak remotes" "1" \
+            "Flatpak is installed, but the 'flathub' remote is missing." \
+            "Check 'flatpak remotes' and re-add Flathub."
+    fi
+else
+    log_issue "ERROR" "command -v flatpak" "1" \
+        "Flatpak is unavailable; ProtonPlus, Gear Lever, and Apostrophe will be skipped." \
+        "Install 'flatpak' with pacman and install the Flatpak apps manually."
+fi
+
+# ---------------------------
+# 6. INSTALL PACMAN PACKAGES
+# ---------------------------
+section "6. Install packages from pacman"
+sudo pacman -S --needed "${PACMAN_PACKAGES[@]}"
+RC=$?
+if [[ "$RC" -eq 0 ]]; then
+    ok "pacman packages installed."
+else
+    log_issue "ERROR" "sudo pacman -S --needed <PACMAN_PACKAGES>" "$RC" \
+        "One or more pacman packages failed to install (renamed package, conflict, low disk space, network error, or cancelled)." \
+        "Check free disk space with 'df -h /', refresh mirrors if needed, and re-run the install command."
+fi
+
+# Mark all requested packages (and flatpak) explicit so 'pacman -Rns' cleanup never removes them.
+INSTALLED_EXPLICIT=()
+for pkg in flatpak "${PACMAN_PACKAGES[@]}"; do
+    pacman -Qq "$pkg" >/dev/null 2>&1 && INSTALLED_EXPLICIT+=("$pkg")
+done
+if [[ "${#INSTALLED_EXPLICIT[@]}" -gt 0 ]]; then
+    if run_logged "WARN" \
+        "Could not mark some requested packages as --asexplicit." \
+        "Run manually: sudo pacman -D --asexplicit flatpak malcontent gst-plugins-base ffmpeg gnome-shell-extension-appindicator" \
+        sudo pacman -D --asexplicit "${INSTALLED_EXPLICIT[@]}"; then
+        ok "All requested packages protected as --asexplicit."
+    fi
+fi
+
+# Groups required for ROCm access on AMD RX 6600
+if getent group render >/dev/null 2>&1 && getent group video >/dev/null 2>&1; then
+    if run_logged "ERROR" \
+        "Failed to add '$USER_NAME' to 'render' and 'video' groups required by ROCm." \
+        "Run manually: sudo usermod -aG render,video $USER_NAME" \
+        sudo usermod -aG render,video "$USER_NAME"; then
+        ok "User '$USER_NAME' added to render and video groups (ROCm)."
+    fi
+else
+    log_issue "WARN" "getent group render/video" "1" \
+        "'render' or 'video' group does not exist yet; ROCm may lack GPU access." \
+        "Verify rocm-hip-sdk/rocm-opencl-sdk installation and check: getent group render video"
+fi
+
+# ---------------------------
+# 7. ROCM RX 6600 OVERRIDE
+# ---------------------------
+section "7. Configure HSA_OVERRIDE_GFX_VERSION=10.3.0 for ROCm"
+ENV_FILE="/etc/environment"
+[[ -f "$ENV_FILE" ]] && sudo cp "$ENV_FILE" "${ENV_FILE}.bak.$(date +%Y%m%d_%H%M%S)"
+ERR_TMP="$(mktemp)"
+sudo python3 - "$ENV_FILE" <<'PYEOF' 2>"$ERR_TMP"
+import os
+import re
+import sys
+
+path = sys.argv[1]
+target_key = "HSA_OVERRIDE_GFX_VERSION"
+target_line = f"{target_key}=10.3.0"
+
+lines = []
+if os.path.exists(path):
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.read().splitlines()
+
+replaced = False
+new_lines = []
+for line in lines:
+    if re.match(rf"^\s*{target_key}\s*=", line):
+        if not replaced:
+            new_lines.append(target_line)
+            replaced = True
+    else:
+        new_lines.append(line)
+
+if not replaced:
+    new_lines.append(target_line)
+
+with open(path, "w", encoding="utf-8") as f:
+    f.write("\n".join(new_lines) + "\n")
+PYEOF
+RC=$?
+if [[ "$RC" -eq 0 ]]; then
+    ok "HSA_OVERRIDE_GFX_VERSION=10.3.0 set in $ENV_FILE (active after reboot)."
+else
+    [[ -s "$ERR_TMP" ]] && cat "$ERR_TMP" >&2
+    log_issue "ERROR" "python3 update /etc/environment" "$RC" \
+        "Failed to write HSA_OVERRIDE_GFX_VERSION=10.3.0 into /etc/environment." \
+        "Add it manually: echo 'HSA_OVERRIDE_GFX_VERSION=10.3.0' | sudo tee -a /etc/environment" \
+        "$(tail -n 30 "$ERR_TMP" 2>/dev/null)"
+fi
+rm -f "$ERR_TMP"
+
+# ---------------------------
+# 8. ENABLE DOCKER ON BOOT
+# ---------------------------
+section "8. Configure and enable Docker (start on boot)"
+if command -v docker >/dev/null 2>&1; then
+    if run_logged "ERROR" \
+        "Failed to enable or start docker.service (possible active VPN bridge conflict or iptables/nftables issue)." \
+        "Check 'sudo systemctl status docker.service && sudo journalctl -u docker -n 40'. If using a VPN, disconnect it, start Docker, then reconnect." \
+        sudo systemctl enable --now docker.service; then
+        ok "docker.service enabled on boot and running."
+    fi
+
+    # Comment out this block if you prefer running 'sudo docker' (docker group grants root-equivalent access).
+    if getent group docker >/dev/null 2>&1; then
+        if run_logged "ERROR" \
+            "Failed to add '$USER_NAME' to the 'docker' group." \
+            "Run manually: sudo usermod -aG docker $USER_NAME" \
+            sudo usermod -aG docker "$USER_NAME"; then
+            ok "User '$USER_NAME' added to docker group (active after reboot)."
+        fi
+    else
+        log_issue "WARN" "getent group docker" "1" \
+            "The 'docker' group does not exist yet in /etc/group." \
+            "Verify Docker installation and run: sudo groupadd -f docker && sudo usermod -aG docker $USER_NAME"
+    fi
+
+    if run_logged "WARN" \
+        "docker info failed while querying the newly started daemon." \
+        "Check with: sudo systemctl status docker.service && sudo docker info" \
+        bash -c "sudo docker info >/dev/null"; then
+        ok "Docker ready: $(docker --version)"
+    fi
+
+    if run_logged "WARN" \
+        "The 'docker compose' plugin did not respond properly." \
+        "Verify with: pacman -Q docker-compose && docker compose version" \
+        docker compose version; then
+        ok "Docker Compose ready."
+    fi
+else
+    log_issue "ERROR" "command -v docker" "1" \
+        "Docker is not installed; skipping docker.service setup." \
+        "Install it manually: sudo pacman -S --needed docker docker-compose docker-buildx"
+fi
+
+# ---------------------------
+# 9. OFFICIAL UPSTREAM AUR PACKAGES
+# ---------------------------
+section "9. Install official upstream AUR packages (paru)"
+paru -S --needed "${AUR_OFFICIAL_PACKAGES[@]}"
+RC=$?
+if [[ "$RC" -eq 0 ]]; then
+    ok "Official AUR packages installed."
+else
+    log_issue "ERROR" "paru -S --needed ${AUR_OFFICIAL_PACKAGES[*]}" "$RC" \
+        "Failed to install dopamine-official and/or zapfast-bin from AUR (cancelled review, checksum/source change, or build error)." \
+        "Retry individually: paru -S dopamine-official  /  paru -S zapfast-bin"
+fi
+
+# ---------------------------
+# 10. COMMUNITY AUR PACKAGES (GSCONNECT + FONTS)
+# ---------------------------
+section "10. Install community AUR packages (GSConnect & fonts)"
+paru -S --needed "${AUR_COMMUNITY_PACKAGES[@]}"
+RC=$?
+if [[ "$RC" -eq 0 ]]; then
+    ok "Community AUR packages installed."
+else
+    log_issue "ERROR" "paru -S --needed ${AUR_COMMUNITY_PACKAGES[*]}" "$RC" \
+        "One or more community AUR packages failed (note: ttf-vista-fonts pulls from archive.org and may occasionally time out; gsconnect builds via meson/ninja/eslint/flake8/python-black)." \
+        "Retry individually with: paru -S <package_name>"
+fi
+
+if command -v fc-cache >/dev/null 2>&1; then
+    if run_logged "WARN" \
+        "fc-cache returned an error while refreshing the font cache." \
+        "Run manually: fc-cache -fv" \
+        fc-cache -fv >/dev/null; then
+        ok "Font cache refreshed (fc-cache -fv)."
+    fi
+fi
+
+# ---------------------------
+# 11. FLATPAK APPLICATIONS
+# ---------------------------
+section "11. Install Flatpak applications (Flathub)"
+if command -v flatpak >/dev/null 2>&1; then
+    for app_id in "${FLATPAK_PACKAGES[@]}"; do
+        run_logged "ERROR" \
+            "Failed to install '$app_id' from Flathub (network, disk space, or missing Flathub remote)." \
+            "Retry manually: flatpak install flathub $app_id" \
+            flatpak install -y flathub "$app_id"
+    done
+    ok "Flatpak installation step finished."
+fi
+
+# ---------------------------
+# 12. KOHARU APPIMAGE VIA GEAR LEVER
+# ---------------------------
+section "12. Download Koharu (official AppImage) and integrate with Gear Lever"
+APPIMAGE_DIR="$HOME/AppImages"
+mkdir -p "$APPIMAGE_DIR"
+
+ERR_TMP="$(mktemp)"
+KOHARU_JSON="$(curl -fsSL https://api.github.com/repos/koharu-rs/koharu/releases/latest 2>"$ERR_TMP")"
+RC=$?
+if [[ "$RC" -ne 0 ]]; then
+    [[ -s "$ERR_TMP" ]] && cat "$ERR_TMP" >&2
+    log_issue "ERROR" "curl api.github.com/repos/koharu-rs/koharu/releases/latest" "$RC" \
+        "Could not query GitHub API for the latest Koharu release (offline network or API rate limit)." \
+        "Download the amd64.AppImage manually from https://github.com/koharu-rs/koharu/releases/latest and add it in Gear Lever." \
+        "$(tail -n 20 "$ERR_TMP" 2>/dev/null)"
+    KOHARU_URL=""
+else
+    KOHARU_URL="$(printf "%s" "$KOHARU_JSON" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+for asset in data.get("assets", []):
+    name = asset.get("name", "")
+    if name.endswith(".AppImage") and "amd64" in name and not name.endswith(".sig"):
+        print(asset.get("browser_download_url", ""))
+        break
+' 2>/dev/null || true)"
+fi
+rm -f "$ERR_TMP"
+
+if [[ -n "$KOHARU_URL" ]]; then
+    KOHARU_FILE="$APPIMAGE_DIR/$(basename "$KOHARU_URL")"
+    info "Downloading $KOHARU_URL ..."
+    if run_logged "ERROR" \
+        "Failed to download the Koharu AppImage from GitHub Releases." \
+        "Download manually from '$KOHARU_URL' into $APPIMAGE_DIR." \
+        curl -fL --progress-bar "$KOHARU_URL" -o "$KOHARU_FILE"; then
+        chmod +x "$KOHARU_FILE"
+        ok "Koharu saved to $KOHARU_FILE."
+        if command -v flatpak >/dev/null 2>&1 && flatpak info it.mijorus.gearlever >/dev/null 2>&1; then
+            if run_logged "WARN" \
+                "Gear Lever CLI could not auto-integrate Koharu (Flatpak filesystem permissions or CLI flag change)." \
+                "Open Gear Lever and drag in: $KOHARU_FILE" \
+                flatpak run it.mijorus.gearlever --integrate "$KOHARU_FILE"; then
+                ok "Koharu integrated with Gear Lever."
+            fi
+        fi
+    fi
+elif [[ "$RC" -eq 0 ]]; then
+    log_issue "ERROR" "Find Koharu amd64.AppImage asset" "1" \
+        "GitHub API responded, but no 'amd64' '.AppImage' asset was found (upstream filename may have changed)." \
+        "Visit https://github.com/koharu-rs/koharu/releases/latest, grab the Linux x86_64 AppImage, and integrate it with Gear Lever."
+fi
+
+# ---------------------------
+# 13. REMOVE NON-VITAL BLOATWARE
+# ---------------------------
+section "13. Remove non-vital packages"
+for unit in cups.service cups.socket cups.path; do
+    sudo systemctl disable --now "$unit" 2>/dev/null || true
+done
+
+REMOVED_COUNT=0
+for pkg in "${BLOAT_PACKAGES[@]}"; do
+    if pacman -Qq "$pkg" >/dev/null 2>&1; then
+        info "Removing $pkg ..."
+        if run_logged "WARN" \
+            "Skipped removing '$pkg' because another installed package depends on it (-Rns protection)." \
+            "Normal for shared dependencies. Inspect reverse dependencies with: pactree -r $pkg" \
+            sudo pacman -Rns --noconfirm "$pkg"; then
+            ok "Removed: $pkg"
+            ((REMOVED_COUNT++))
+        fi
+    fi
+done
+ok "Cleanup complete ($REMOVED_COUNT packages removed)."
+
+# Post-cleanup sanity check
+for vital_bin in flatpak ffmpeg docker uv ptyxis tldr; do
+    if ! command -v "$vital_bin" >/dev/null 2>&1; then
+        log_issue "ERROR" "Post-cleanup check: $vital_bin" "1" \
+            "ALERT: '$vital_bin' is missing after BLOAT_PACKAGES removal." \
+            "Inspect /var/log/pacman.log and reinstall the corresponding package with pacman."
+    fi
+done
+
+# ---------------------------
+# 14. HIDE UNNECESSARY .DESKTOP ICONS
+# ---------------------------
+section "14. Hide unnecessary app drawer icons"
+LOCAL_APPS_DIR="$HOME/.local/share/applications"
+mkdir -p "$LOCAL_APPS_DIR"
+HIDDEN_COUNT=0
+
+for desktop_file in "${HIDDEN_DESKTOP_FILES[@]}"; do
+    src="/usr/share/applications/$desktop_file"
+    dst="$LOCAL_APPS_DIR/$desktop_file"
+    [[ -f "$src" ]] || continue
+
+    ERR_TMP="$(mktemp)"
+    python3 - "$src" "$dst" <<'PYEOF' 2>"$ERR_TMP"
+import sys
+
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "r", encoding="utf-8") as fp:
+    lines = fp.read().splitlines()
+
+out = []
+in_entry = False
+inserted = False
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        if in_entry and not inserted:
+            out.append("NoDisplay=true")
+            inserted = True
+        in_entry = (stripped == "[Desktop Entry]")
+        out.append(line)
+        continue
+    if in_entry and stripped.startswith("NoDisplay="):
+        continue
+    out.append(line)
+
+if in_entry and not inserted:
+    out.append("NoDisplay=true")
+
+with open(dst, "w", encoding="utf-8") as fp:
+    fp.write("\n".join(out) + "\n")
+PYEOF
+    RC=$?
+    if [[ "$RC" -eq 0 ]]; then
+        ((HIDDEN_COUNT++))
+    else
+        [[ -s "$ERR_TMP" ]] && cat "$ERR_TMP" >&2
+        log_issue "WARN" "Hide $desktop_file" "$RC" \
+            "Could not create NoDisplay=true override for '$desktop_file' in $LOCAL_APPS_DIR." \
+            "Check permissions on $LOCAL_APPS_DIR and add NoDisplay=true under [Desktop Entry]." \
+            "$(tail -n 20 "$ERR_TMP" 2>/dev/null)"
+    fi
+    rm -f "$ERR_TMP"
+done
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    run_logged "WARN" \
+        "update-desktop-database returned an error while rebuilding launcher cache." \
+        "Run manually: update-desktop-database ~/.local/share/applications" \
+        update-desktop-database "$LOCAL_APPS_DIR"
+fi
+ok "Icons hidden in $LOCAL_APPS_DIR: $HIDDEN_COUNT."
+
+# ---------------------------
+# 15. PTYXIS IN NAUTILUS CONTEXT MENU
+# ---------------------------
+section "15. Configure 'Open in Ptyxis' in Nautilus"
+NAUTILUS_EXT_DIR="$HOME/.local/share/nautilus-python/extensions"
+if run_logged "ERROR" \
+    "Could not create Nautilus extensions directory ($NAUTILUS_EXT_DIR)." \
+    "Check permissions with: ls -la ~/.local/share" \
+    mkdir -p "$NAUTILUS_EXT_DIR"; then
+
+    cat <<'EOF' > "$NAUTILUS_EXT_DIR/open_in_ptyxis.py"
+import subprocess
+import gi
+
+gi.require_version("Nautilus", "4.1")
+from gi.repository import GObject, Nautilus
+
+
+class OpenInPtyxisExtension(GObject.GObject, Nautilus.MenuProvider):
+    def _open_ptyxis(self, _menu, path):
+        subprocess.Popen(["ptyxis", "--new-window", f"--working-directory={path}"])
+
+    def get_file_items(self, files):
+        if len(files) != 1 or not files[0].is_directory():
+            return []
+        path = files[0].get_location().get_path()
+        if not path:
+            return []
+        item = Nautilus.MenuItem(
+            name="OpenInPtyxisExtension::open_folder",
+            label="Open in Ptyxis",
+            tip="Open this folder in Ptyxis",
+        )
+        item.connect("activate", self._open_ptyxis, path)
+        return [item]
+
+    def get_background_items(self, current_folder):
+        path = current_folder.get_location().get_path()
+        if not path:
+            return []
+        item = Nautilus.MenuItem(
+            name="OpenInPtyxisExtension::open_background",
+            label="Open in Ptyxis",
+            tip="Open current directory in Ptyxis",
+        )
+        item.connect("activate", self._open_ptyxis, path)
+        return [item]
+EOF
+
+    chmod 644 "$NAUTILUS_EXT_DIR/open_in_ptyxis.py"
+    nautilus -q 2>/dev/null || true
+    ok "Extension created at $NAUTILUS_EXT_DIR/open_in_ptyxis.py."
+fi
+
+# ---------------------------
+# 16. CLI TOOLS (UV & TLDR CACHE)
+# ---------------------------
+section "16. Install CLI tools via uv and initialize tldr cache"
+if command -v uv >/dev/null 2>&1; then
+    run_logged "WARN" \
+        "uv tool update-shell returned an error while updating your shell profile." \
+        "Ensure 'export PATH=\"\$HOME/.local/bin:\$PATH\"' is present in ~/.bashrc." \
+        uv tool update-shell
+
+    export PATH="$HOME/.local/bin:$PATH"
+    hash -r
+
+    run_logged "ERROR" \
+        "Failed to install yt-dlp via uv (network or PyPI error)." \
+        "Retry manually: uv tool install --upgrade yt-dlp" \
+        uv tool install --upgrade yt-dlp
+
+    run_logged "ERROR" \
+        "Failed to install gallery-dl via uv (network or PyPI error)." \
+        "Retry manually: uv tool install --upgrade gallery-dl" \
+        uv tool install --upgrade gallery-dl
+
+    run_logged "ERROR" \
+        "Failed to install instaloader (with browser_cookie3) via uv." \
+        "Retry manually: uv tool install --upgrade --with=browser_cookie3 instaloader" \
+        uv tool install --upgrade --with=browser_cookie3 instaloader
+
+    hash -r
+    ok "uv tool verification:"
+    for tool in yt-dlp gallery-dl instaloader; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            printf "  - %s: %s\n" "$tool" "$(command -v "$tool")"
+        else
+            log_issue "WARN" "command -v $tool" "1" \
+                "'$tool' was not found in PATH yet." \
+                "Open a new terminal or check ~/.local/bin/$tool."
+        fi
+    done
+else
+    log_issue "ERROR" "command -v uv" "1" \
+        "uv is not installed; skipping yt-dlp, gallery-dl, and instaloader." \
+        "Install with 'sudo pacman -S uv' and run the 'uv tool install' commands."
+fi
+
+if command -v tldr >/dev/null 2>&1; then
+    if run_logged "WARN" \
+        "Could not initialize the tldr page cache (temporary network or GitHub error)." \
+        "Retry later with: tldr --update" \
+        tldr --update; then
+        ok "Initial tldr cache downloaded."
+    fi
+else
+    log_issue "WARN" "command -v tldr" "1" \
+        "tldr (tealdeer) not found in PATH; skipping initial cache download." \
+        "Install with: sudo pacman -S tealdeer && tldr --update"
+fi
+
+# ---------------------------
+# 17. DEPLOY CONFIGS, TEMPLATES & update-all FROM GITHUB REPO
+# ---------------------------
+section "17. Deploy configs, templates, and update-all from GitHub repo"
+
+copy_dir_contents() {
+    local src="$1"
+    local dst="$2"
+    if [[ -d "$src" ]]; then
+        mkdir -p "$dst"
+        if run_logged "ERROR" \
+            "Failed to copy contents of '$src' to '$dst'." \
+            "Check disk space with 'df -h ~' and verify permissions on '$src'." \
+            cp -r --no-preserve=mode,ownership "$src"/. "$dst"/; then
+            ok "Copied contents: $src -> $dst"
+        fi
+    else
+        log_issue "WARN" "Check source directory $src" "1" \
+            "Directory '$src' was not found in the repository; skipped copying to '$dst'." \
+            "Verify the path in $REPO_URL."
+    fi
+}
+
+if ensure_repo; then
+    copy_dir_contents "$REPO_DIR/config/Templates" "$HOME/Templates"
+    copy_dir_contents "$REPO_DIR/config/yt-dlp" "$HOME/.config/yt-dlp"
+
+    if [[ -d "$REPO_DIR/config/MangoHud" ]]; then
+        mkdir -p "$HOME/.config"
+        if run_logged "ERROR" \
+            "Failed to copy MangoHud config folder to ~/.config/." \
+            "Copy manually: cp -r --no-preserve=mode,ownership '$REPO_DIR/config/MangoHud' ~/.config/" \
+            cp -r --no-preserve=mode,ownership "$REPO_DIR/config/MangoHud" "$HOME/.config/"; then
+            ok "Copied folder: $REPO_DIR/config/MangoHud -> $HOME/.config/MangoHud"
+        fi
+    else
+        log_issue "WARN" "Check source directory $REPO_DIR/config/MangoHud" "1" \
+            "MangoHud config directory was not found in the repository." \
+            "Verify config/MangoHud exists in $REPO_URL."
+    fi
+
+    copy_dir_contents "$REPO_DIR/config/instaloader" "$HOME/.config/instaloader"
+
+    UPDATE_ALL_SRC="$REPO_DIR/scripts/update-all"
+    UPDATE_ALL_DST="$HOME/.local/bin/update-all"
+    if [[ -f "$UPDATE_ALL_SRC" ]]; then
+        mkdir -p "$HOME/.local/bin"
+        if run_logged "ERROR" \
+            "Failed to copy '$UPDATE_ALL_SRC' to '$UPDATE_ALL_DST'." \
+            "Copy manually: cp --no-preserve=mode,ownership '$UPDATE_ALL_SRC' '$UPDATE_ALL_DST' && chmod 755 '$UPDATE_ALL_DST'" \
+            cp --no-preserve=mode,ownership "$UPDATE_ALL_SRC" "$UPDATE_ALL_DST"; then
+            if run_logged "ERROR" \
+                "Failed to set executable permissions on '$UPDATE_ALL_DST'." \
+                "Run manually: chmod 755 '$UPDATE_ALL_DST'" \
+                chmod 755 "$UPDATE_ALL_DST"; then
+                ok "Deployed: $UPDATE_ALL_SRC -> $UPDATE_ALL_DST (755)."
+            fi
+        fi
+    else
+        log_issue "WARN" "Check source file $UPDATE_ALL_SRC" "1" \
+            "'$UPDATE_ALL_SRC' was not found in the repository." \
+            "Verify scripts/update-all exists in $REPO_URL."
+    fi
+else
+    log_issue "WARN" "Deploy repo files" "1" \
+        "Skipped deploying configs, Templates, and update-all because the GitHub repo was unavailable." \
+        "Clone $REPO_URL manually and copy config/* and scripts/update-all."
+fi
+
+# ---------------------------
+# 18. CONFIGURE SYSTEMD-RESOLVED & NEXTDNS (FROM /mnt/Almacenamiento/nextdns)
+# ---------------------------
+section "18. Configure systemd-resolved and NextDNS"
+RESOLVED_CONF="/etc/systemd/resolved.conf"
+NEXTDNS_CONFIGURED=false
+NEXTDNS_LINES=""
+
+if [[ "$STORAGE_MOUNTED" == true && -f "$NEXTDNS_FILE" ]]; then
+    # Normalize CRLF line endings and drop any redundant [Resolve] header line
+    NEXTDNS_LINES="$(tr -d '\r' < "$NEXTDNS_FILE" | sed '/^[[:space:]]*\[Resolve\][[:space:]]*$/d')"
+    if grep -qE '^[[:space:]]*DNS=' <<< "$NEXTDNS_LINES"; then
+        NEXTDNS_CONFIGURED=true
+    else
+        log_issue "WARN" "Validate $NEXTDNS_FILE" "1" \
+            "'$NEXTDNS_FILE' exists, but contains no active (uncommented) 'DNS=' line; leaving router DNS enabled." \
+            "Add your active NextDNS 'DNS=...' line to $NEXTDNS_FILE and re-run this section."
+    fi
+else
+    log_issue "WARN" "Read $NEXTDNS_FILE" "1" \
+        "Could not read '$NEXTDNS_FILE' (partition not mounted or file missing); leaving router DNS enabled so internet stays working." \
+        "Create $NEXTDNS_FILE with your NextDNS lines (DNS=..., DNSOverTLS=yes, Domains=~.) and apply them to $RESOLVED_CONF."
+fi
+
+if [[ "$NEXTDNS_CONFIGURED" == true ]]; then
+    if [[ -f "$RESOLVED_CONF" ]]; then
+        sudo cp "$RESOLVED_CONF" "${RESOLVED_CONF}.bak.$(date +%Y%m%d_%H%M%S)"
+        ERR_TMP="$(mktemp)"
+        sudo python3 - "$RESOLVED_CONF" "$NEXTDNS_LINES" <<'PYEOF' 2>"$ERR_TMP"
+import re
+import sys
+
+path = sys.argv[1]
+block_body = sys.argv[2].strip()
+start_marker = "# >>> NEXTDNS_CONFIG >>>"
+end_marker = "# <<< NEXTDNS_CONFIG <<<"
+
+with open(path, "r", encoding="utf-8") as f:
+    content = f.read()
+
+pattern = re.compile(rf"\n?{re.escape(start_marker)}.*?{re.escape(end_marker)}\n?", re.DOTALL)
+content = pattern.sub("\n", content)
+
+managed_block = f"\n{start_marker}\n{block_body}\n{end_marker}\n"
+
+if re.search(r"^\[Resolve\]\s*$", content, re.MULTILINE):
+    content = re.sub(
+        r"(^\[Resolve\]\s*$)",
+        lambda m: m.group(1) + "\n" + managed_block,
+        content,
+        count=1,
+        flags=re.MULTILINE,
+    )
+else:
+    content = content.rstrip() + "\n\n[Resolve]\n" + managed_block
+
+with open(path, "w", encoding="utf-8") as f:
+    f.write(content)
+PYEOF
+        RC=$?
+        if [[ "$RC" -eq 0 ]]; then
+            ok "NextDNS lines from $NEXTDNS_FILE applied to $RESOLVED_CONF."
+        else
+            [[ -s "$ERR_TMP" ]] && cat "$ERR_TMP" >&2
+            NEXTDNS_CONFIGURED=false
+            log_issue "ERROR" "python3 update $RESOLVED_CONF" "$RC" \
+                "Failed to update $RESOLVED_CONF with NextDNS configuration." \
+                "Restore ${RESOLVED_CONF}.bak.* if needed and paste your lines under [Resolve] manually." \
+                "$(tail -n 30 "$ERR_TMP" 2>/dev/null)"
+        fi
+        rm -f "$ERR_TMP"
+    else
+        NEXTDNS_CONFIGURED=false
+        log_issue "ERROR" "Check $RESOLVED_CONF" "1" \
+            "$RESOLVED_CONF was not found." \
+            "Verify systemd installation and create $RESOLVED_CONF with a [Resolve] section."
+    fi
+fi
+
+run_logged "ERROR" \
+    "Failed to create /etc/NetworkManager/conf.d/dns.conf." \
+    "Create it manually with '[main]\\ndns=systemd-resolved'." \
+    bash -c "sudo mkdir -p /etc/NetworkManager/conf.d && printf '[main]\ndns=systemd-resolved\n' | sudo tee /etc/NetworkManager/conf.d/dns.conf >/dev/null"
+
+run_logged "ERROR" \
+    "Failed to enable or start systemd-resolved.service." \
+    "Check with: sudo systemctl status systemd-resolved.service && sudo journalctl -u systemd-resolved" \
+    sudo systemctl enable --now systemd-resolved.service
+
+if [[ ! -L /etc/resolv.conf ]] || [[ "$(readlink -f /etc/resolv.conf)" != "/run/systemd/resolve/stub-resolv.conf" ]]; then
+    if run_logged "ERROR" \
+        "Failed to symlink /etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf." \
+        "Run manually: sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf" \
+        sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf; then
+        ok "Symlink /etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf created."
+    fi
+fi
+
+if [[ "$NEXTDNS_CONFIGURED" == true ]]; then
+    run_logged "ERROR" \
+        "Failed to restart systemd-resolved after writing NextDNS lines (check syntax in $NEXTDNS_FILE)." \
+        "Inspect with: sudo journalctl -u systemd-resolved -n 30" \
+        sudo systemctl restart systemd-resolved.service
+fi
+
+# ---------------------------
+# 19. STATIC IP 192.168.100.99/24 (GW 192.168.100.1)
+# ---------------------------
+section "19. Configure static IP ${STATIC_IP}/${STATIC_PREFIX}"
+if command -v nmcli >/dev/null 2>&1; then
+    ACTIVE_CON="$(nmcli -t -f NAME,TYPE,DEVICE connection show --active | awk -F: '$2=="802-3-ethernet" || $2=="802-11-wireless" {print $1; exit}')"
+    if [[ -n "$ACTIVE_CON" ]]; then
+        NM_ARGS=(
+            ipv4.method manual
+            ipv4.addresses "${STATIC_IP}/${STATIC_PREFIX}"
+            ipv4.gateway "$STATIC_GATEWAY"
+        )
+        if [[ "$NEXTDNS_CONFIGURED" == true ]]; then
+            NM_ARGS+=(ipv4.ignore-auto-dns yes)
+        fi
+
+        if run_logged "ERROR" \
+            "nmcli failed to modify connection '$ACTIVE_CON' with static IP ${STATIC_IP}/${STATIC_PREFIX}." \
+            "Check connection names with 'nmcli connection show' or set it in GNOME Settings -> Network." \
+            sudo nmcli connection modify "$ACTIVE_CON" "${NM_ARGS[@]}"; then
+            if run_logged "ERROR" \
+                "nmcli updated '$ACTIVE_CON' but failed to bring it back up (possible IP conflict on $STATIC_IP)." \
+                "Check 'ip a', 'nmcli device status', and your router DHCP range." \
+                sudo nmcli connection up "$ACTIVE_CON"; then
+                ok "Static IP applied to '$ACTIVE_CON': ${STATIC_IP}/${STATIC_PREFIX} (GW: ${STATIC_GATEWAY})."
+            fi
+        fi
+    else
+        log_issue "ERROR" "nmcli connection show --active" "1" \
+            "No active Ethernet or Wi-Fi connection detected; static IP $STATIC_IP was not applied." \
+            "Connect to your network and check: nmcli connection show"
+    fi
+else
+    log_issue "ERROR" "command -v nmcli" "1" \
+        "nmcli (NetworkManager) is not available." \
+        "Check with: systemctl status NetworkManager"
+fi
+
+# ---------------------------
+# 20. UFW RULES FOR GSCONNECT (1714:1764 TCP/UDP ON LAN)
+# ---------------------------
+section "20. Configure UFW firewall for GSConnect"
+if command -v ufw >/dev/null 2>&1; then
+    run_logged "ERROR" \
+        "Failed to add GSConnect TCP 1714:1764 UFW rule." \
+        "Run manually: sudo ufw allow from $LAN_SUBNET to any port 1714:1764 proto tcp comment 'GSConnect TCP (LAN)'" \
+        sudo ufw allow from "$LAN_SUBNET" to any port 1714:1764 proto tcp comment 'GSConnect TCP (LAN)'
+
+    run_logged "ERROR" \
+        "Failed to add GSConnect UDP 1714:1764 UFW rule." \
+        "Run manually: sudo ufw allow from $LAN_SUBNET to any port 1714:1764 proto udp comment 'GSConnect UDP (LAN)'" \
+        sudo ufw allow from "$LAN_SUBNET" to any port 1714:1764 proto udp comment 'GSConnect UDP (LAN)'
+
+    if sudo ufw status 2>/dev/null | grep -q "Status: active"; then
+        if run_logged "ERROR" \
+            "Failed to reload UFW after adding GSConnect rules." \
+            "Check with: sudo ufw status verbose && sudo ufw reload" \
+            sudo ufw reload; then
+            ok "GSConnect rules (1714:1764 TCP/UDP from $LAN_SUBNET) applied and UFW reloaded."
+        fi
+    else
+        ok "GSConnect rules added (UFW is currently inactive; rules will apply once enabled)."
+    fi
+else
+    log_issue "WARN" "command -v ufw" "1" \
+        "ufw is not installed; skipped GSConnect port rules." \
+        "Install ufw if desired and allow 1714:1764 TCP/UDP from $LAN_SUBNET."
+fi
+
+# ---------------------------
+# 21. LOCAL SEARXNG (FROM GITHUB REPO)
+# ---------------------------
+section "21. Install and configure local SearXNG (Docker)"
+if ensure_repo && [[ -f "$REPO_DIR/scripts/setup-searxng.sh" ]]; then
+    if run_logged "ERROR" \
+        "Local SearXNG installation or verification failed via scripts/setup-searxng.sh." \
+        "Check 'sudo docker logs searxng' and 'sudo iptables -L DOCKER-USER -n -v', or run: bash '$REPO_DIR/scripts/setup-searxng.sh'" \
+        bash "$REPO_DIR/scripts/setup-searxng.sh"; then
+        ok "Local SearXNG installed and verified (port 8888, localhost/LAN only)."
+    fi
+else
+    log_issue "WARN" "Check scripts/setup-searxng.sh" "1" \
+        "Skipped SearXNG setup because the repository or scripts/setup-searxng.sh was not found." \
+        "Verify scripts/setup-searxng.sh exists in $REPO_URL and run it manually."
+fi
+
+# ---------------------------
+# 22. GNOME SETTINGS, EXTENSIONS & POWER MODE
+# ---------------------------
+section "22. Configure GNOME settings, extensions, and power mode"
+
+if command -v powerprofilesctl >/dev/null 2>&1; then
+    if powerprofilesctl list 2>/dev/null | grep -q 'performance:'; then
+        if run_logged "WARN" \
+            "Could not set power profile to 'performance' with powerprofilesctl." \
+            "Check 'systemctl status power-profiles-daemon' (or tuned-ppd) and retry: powerprofilesctl set performance" \
+            powerprofilesctl set performance; then
+            ok "Power Mode set to: performance."
+        fi
+    else
+        log_issue "WARN" "powerprofilesctl list" "1" \
+            "Your CPU/platform driver does not expose a 'performance' profile via powerprofilesctl." \
+            "Check scaling driver with: cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver"
+    fi
+else
+    log_issue "WARN" "command -v powerprofilesctl" "1" \
+        "powerprofilesctl is not installed; skipping Power Mode change." \
+        "Install 'power-profiles-daemon' or configure it in GNOME Settings -> Power."
+fi
+
+if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && command -v gsettings >/dev/null 2>&1; then
+    # Night Light: 18:30 (18.5) to 05:00 (5.0), 2700 K
+    run_logged "ERROR" "Failed to enable night-light-enabled." "Check GNOME Settings -> Displays -> Night Light." \
+        gsettings set org.gnome.settings-daemon.plugins.color night-light-enabled true
+    run_logged "ERROR" "Failed to disable automatic night light schedule." "Check GNOME Settings -> Displays -> Night Light." \
+        gsettings set org.gnome.settings-daemon.plugins.color night-light-schedule-automatic false
+    run_logged "ERROR" "Failed to set night light start time (18:30)." "Check org.gnome.settings-daemon.plugins.color." \
+        gsettings set org.gnome.settings-daemon.plugins.color night-light-schedule-from 18.5
+    run_logged "ERROR" "Failed to set night light end time (05:00)." "Check org.gnome.settings-daemon.plugins.color." \
+        gsettings set org.gnome.settings-daemon.plugins.color night-light-schedule-to 5.0
+    run_logged "ERROR" "Failed to set night light temperature (${NIGHT_LIGHT_TEMP} K)." "Check night-light-temperature via gsettings/dconf." \
+        gsettings set org.gnome.settings-daemon.plugins.color night-light-temperature "$NIGHT_LIGHT_TEMP"
+    ok "Night Light configured: 18:30 - 05:00 at ${NIGHT_LIGHT_TEMP} K."
+
+    # Minimize & maximize buttons on the right
+    if run_logged "ERROR" \
+        "Failed to enable minimize/maximize titlebar buttons." \
+        "Enable them in GNOME Tweaks -> Windows -> Titlebar Buttons." \
+        gsettings set org.gnome.desktop.wm.preferences button-layout ':minimize,maximize,close'; then
+        ok "Minimize/maximize buttons enabled on the right."
+    fi
+
+    # Papirus-Dark icon theme
+    if run_logged "ERROR" \
+        "Failed to set Papirus-Dark icon theme." \
+        "Verify 'papirus-icon-theme' is installed and set it in GNOME Tweaks -> Appearance." \
+        gsettings set org.gnome.desktop.interface icon-theme 'Papirus-Dark'; then
+        ok "Icon theme set to Papirus-Dark."
+    fi
+
+    # Enable GNOME extensions via gsettings (avoids Wayland 'does not exist' before reboot)
+    run_logged "ERROR" \
+        "Failed to set org.gnome.shell disable-user-extensions to false." \
+        "Enable user extensions inside Extension Manager." \
+        gsettings set org.gnome.shell disable-user-extensions false
+
+    ERR_TMP="$(mktemp)"
+    python3 - "${GNOME_EXTENSIONS_ENABLE[@]}" <<'PYEOF' 2>"$ERR_TMP"
+import ast
+import subprocess
+import sys
+
+desired = sys.argv[1:]
+schema = "org.gnome.shell"
+key = "enabled-extensions"
+
+raw = subprocess.check_output(["gsettings", "get", schema, key], text=True).strip()
+enabled = [] if raw.startswith("@as ") else ast.literal_eval(raw)
+
+for uuid in desired:
+    if uuid not in enabled:
+        enabled.append(uuid)
+
+subprocess.check_call(["gsettings", "set", schema, key, str(enabled)])
+PYEOF
+    RC=$?
+    if [[ "$RC" -eq 0 ]]; then
+        ok "Extensions registered in enabled-extensions (AppIndicator & GSConnect; active after reboot)."
+        for ext_uuid in "${GNOME_EXTENSIONS_ENABLE[@]}"; do
+            if gnome-extensions list 2>/dev/null | grep -qx "$ext_uuid"; then
+                gnome-extensions enable "$ext_uuid" 2>/dev/null || true
+            fi
+        done
+    else
+        [[ -s "$ERR_TMP" ]] && cat "$ERR_TMP" >&2
+        log_issue "ERROR" "python3 enable GNOME extensions" "$RC" \
+            "Failed to update org.gnome.shell enabled-extensions." \
+            "Enable them via Extension Manager or after reboot with: gnome-extensions enable <uuid>" \
+            "$(tail -n 20 "$ERR_TMP" 2>/dev/null)"
+    fi
+    rm -f "$ERR_TMP"
+
+    # Custom shortcuts (idempotent, preserves existing shortcuts)
+    DOWNLOAD_DIR="$(xdg-user-dir DOWNLOAD 2>/dev/null || echo "$HOME/Downloads")"
+    ERR_TMP="$(mktemp)"
+    python3 - "$DOWNLOAD_DIR" <<'PYEOF' 2>"$ERR_TMP"
+import ast
+import subprocess
+import sys
+
+download_dir = sys.argv[1]
+schema = "org.gnome.settings-daemon.plugins.media-keys"
+key = "custom-keybindings"
+base_path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+
+desired = [
+    ("Open Downloads", f'nautilus "{download_dir}"', "<Super>e"),
+    ("Suspend System", "systemctl suspend", "<Shift><Super>l"),
+    ("Open Terminal (Ptyxis)", "ptyxis", "<Super>Return"),
+]
+
+raw = subprocess.check_output(["gsettings", "get", schema, key], text=True).strip()
+paths = [] if raw.startswith("@as ") else ast.literal_eval(raw)
+
+def get_prop(path, prop):
+    rel = f"{schema}.custom-keybinding:{path}"
+    return subprocess.check_output(["gsettings", "get", rel, prop], text=True).strip().strip("'")
+
+def set_props(path, name, cmd, binding):
+    rel = f"{schema}.custom-keybinding:{path}"
+    subprocess.check_call(["gsettings", "set", rel, "name", name])
+    subprocess.check_call(["gsettings", "set", rel, "command", cmd])
+    subprocess.check_call(["gsettings", "set", rel, "binding", binding])
+
+existing_by_name = {get_prop(p, "name"): p for p in paths}
+
+idx = 0
+for name, cmd, binding in desired:
+    if name in existing_by_name:
+        set_props(existing_by_name[name], name, cmd, binding)
+    else:
+        while f"{base_path}/custom{idx}/" in paths:
+            idx += 1
+        new_path = f"{base_path}/custom{idx}/"
+        set_props(new_path, name, cmd, binding)
+        paths.append(new_path)
+
+subprocess.check_call(["gsettings", "set", schema, key, str(paths)])
+PYEOF
+    RC=$?
+    if [[ "$RC" -eq 0 ]]; then
+        ok "Custom shortcuts configured (Super+E, Shift+Super+L, Super+Enter)."
+    else
+        [[ -s "$ERR_TMP" ]] && cat "$ERR_TMP" >&2
+        log_issue "ERROR" "python3 configure GNOME custom-keybindings" "$RC" \
+            "Failed to configure custom shortcuts (Super+E, Shift+Super+L, Super+Enter)." \
+            "Add them manually in GNOME Settings -> Keyboard -> View and Customize Shortcuts -> Custom Shortcuts." \
+            "$(tail -n 30 "$ERR_TMP" 2>/dev/null)"
+    fi
+    rm -f "$ERR_TMP"
+else
+    log_issue "WARN" "Check DBUS_SESSION_BUS_ADDRESS / gsettings" "1" \
+        "No active graphical D-Bus session detected; skipped GNOME gsettings tweaks." \
+        "Run this script from a terminal opened inside GNOME (not TTY or SSH)."
+fi
+
+# ---------------------------
+# FINAL SUMMARY
+# ---------------------------
+section "FINAL SUMMARY"
+cat <<EOF
+1. Reboot your system to fully apply:
+   - bash (/usr/bin/bash) as the default login shell session-wide.
+   - 'render' and 'video' groups + HSA_OVERRIDE_GFX_VERSION=10.3.0 (/etc/environment).
+   - 'docker' group (run docker / docker compose without sudo).
+   - GNOME extensions (AppIndicator & GSConnect), Flatpak menu entries, and hidden icons.
+2. Verify Docker, ROCm, UFW, DNS, and extensions after reboot:
+   docker info && docker compose version
+   echo \$HSA_OVERRIDE_GFX_VERSION && rocminfo | grep -E "Name:|gfx"
+   sudo ufw status verbose && sudo iptables -L DOCKER-USER -n -v
+   resolvectl status
+   gnome-extensions list --enabled
+3. Steam first-game crash tip (Valve issue #14001):
+   If Steam crashes on your first download with an empty library, install
+   Steam Linux Runtime 4.0 first: steam steam://install/4183110
+4. Zed CLI binary:
+   Arch Linux packages Zed's CLI as 'zeditor' (to avoid conflicting with zfs-utils).
+5. Docker + UFW security note:
+   Published container ports can bypass UFW's INPUT chain. Bind local-only services
+   to 127.0.0.1:PORT:PORT or filter them in /etc/ufw/after.rules (DOCKER-USER).
+6. Local SearXNG:
+   Web:  http://localhost:8888  |  LAN: http://192.168.100.99:8888
+   JSON: http://localhost:8888/search?q=test&format=json
+7. Future updates:
+   Run 'update-all' (or 'update-all --rate-mirrors --clean').
+   All logs are saved under ~/Documents/Logs/.
+8. Koharu on AMD/Wayland:
+   If the window opens black, launch it with: WGPU_BACKEND=vulkan
+EOF
+ok "Post-install script finished!"

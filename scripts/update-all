@@ -1,0 +1,482 @@
+#!/usr/bin/env bash
+# =============================================================================
+# All-in-One Updater for CachyOS (with plain-text error & warning log)
+# Log: ~/Documents/Logs/update_errors_YYYYMMDD_HHMMSS.log
+# Usage:
+#   update-all                 # Standard update
+#   update-all --rate-mirrors  # Re-rate CachyOS mirrors before paru -Syu
+#   update-all --clean         # Also prune old caches (paccache / uv)
+#   update-all --help          # Show help
+# =============================================================================
+
+set -uo pipefail
+
+DO_RATE_MIRRORS=false
+DO_CLEAN=false
+
+for arg in "$@"; do
+    case "$arg" in
+        --rate-mirrors) DO_RATE_MIRRORS=true ;;
+        --clean)        DO_CLEAN=true ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: update-all [options]
+  --rate-mirrors  Run cachyos-rate-mirrors before paru -Syu
+  --clean         Prune old caches (paccache -rk2, -ruk0, and uv cache prune)
+  -h, --help      Show this help message
+EOF
+            exit 0
+            ;;
+        *)
+            printf "Unknown option: %s (use --help)\n" "$arg" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ "$EUID" -eq 0 ]]; then
+    printf "DO NOT run this script as root or with sudo.\n" >&2
+    exit 1
+fi
+
+# ---------------------------
+# GLOBAL STATE & LOGGING
+# ---------------------------
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+CURRENT_STEP="Initialization"
+ERROR_COUNT=0
+WARN_COUNT=0
+REBOOT_NEEDED=false
+RUNNING_KERNEL="$(uname -r)"
+LOG_DIR="$HOME/Documents/Logs"
+ERROR_LOG="$LOG_DIR/update_errors_$(date +%Y%m%d_%H%M%S).log"
+LOG_INITIALIZED=false
+SUDO_KEEPALIVE_PID=""
+SCRIPT_START="$(date '+%Y-%m-%d %H:%M:%S')"
+
+info() { printf "${BLUE}[INFO]${NC} %s\n" "$*"; }
+ok()   { printf "${GREEN}[ OK ]${NC} %s\n" "$*"; }
+warn() { printf "${YELLOW}[WARN]${NC} %s\n" "$*"; }
+err()  { printf "${RED}[ERR ]${NC} %s\n" "$*" >&2; }
+
+section() {
+    CURRENT_STEP="$*"
+    printf "\n${BLUE}============================================================${NC}\n"
+    printf "${BLUE}  %s${NC}\n" "$*"
+    printf "${BLUE}============================================================${NC}\n"
+}
+
+init_error_log() {
+    if mkdir -p "$LOG_DIR" 2>/dev/null; then
+        cat <<EOF > "$ERROR_LOG"
+================================================================================
+  ERROR & WARNING LOG - CACHYOS UPDATE (update-all)
+  Started: $SCRIPT_START
+  User:    $USER
+  Host:    $(hostname 2>/dev/null || echo "unknown")
+  Kernel:  $RUNNING_KERNEL
+  Flags:   rate-mirrors=$DO_RATE_MIRRORS | clean=$DO_CLEAN
+================================================================================
+
+EOF
+        LOG_INITIALIZED=true
+    else
+        warn "Could not create $LOG_DIR for the error log."
+    fi
+}
+
+log_issue() {
+    local severity="$1"
+    local action="$2"
+    local rc="$3"
+    local explanation="$4"
+    local fix_hint="$5"
+    local detail="${6:-}"
+
+    if [[ "$severity" == "WARN" ]]; then
+        ((WARN_COUNT++))
+        warn "$explanation"
+    else
+        ((ERROR_COUNT++))
+        err "$explanation"
+    fi
+
+    if [[ "$LOG_INITIALIZED" == true ]]; then
+        {
+            printf "--------------------------------------------------------------------------------\n"
+            printf "[%s] [%s] Step: %s\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$severity" "$CURRENT_STEP"
+            printf "Action / Command: %s\n" "$action"
+            printf "Exit code:        %s\n" "$rc"
+            printf "What happened:    %s\n" "$explanation"
+            printf "How to fix:       %s\n" "$fix_hint"
+            if [[ -n "$detail" ]]; then
+                printf "Captured stderr (last lines):\n"
+                printf "%s\n" "$detail" | sed 's/^/    /'
+            fi
+            printf "\n"
+        } >> "$ERROR_LOG"
+    fi
+}
+
+run_logged() {
+    local severity="$1"
+    local explanation="$2"
+    local fix_hint="$3"
+    shift 3
+
+    local err_tmp rc detail=""
+    err_tmp="$(mktemp)"
+    "$@" 2>"$err_tmp"
+    rc=$?
+
+    if [[ -s "$err_tmp" ]]; then
+        cat "$err_tmp" >&2
+    fi
+
+    if [[ "$rc" -ne 0 ]]; then
+        [[ -s "$err_tmp" ]] && detail="$(tail -n 30 "$err_tmp")"
+        log_issue "$severity" "$*" "$rc" "$explanation" "$fix_hint" "$detail"
+    fi
+
+    rm -f "$err_tmp"
+    return "$rc"
+}
+
+write_log_summary() {
+    local final_rc="$1"
+    if [[ "$LOG_INITIALIZED" == true ]]; then
+        {
+            printf "================================================================================\n"
+            printf "  LOG SUMMARY\n"
+            printf "  Finished:       %s\n" "$(date '+%Y-%m-%d %H:%M:%S')"
+            printf "  Final code:     %s\n" "$final_rc"
+            printf "  Total errors:   %s\n" "$ERROR_COUNT"
+            printf "  Total warnings: %s\n" "$WARN_COUNT"
+            printf "  Reboot needed:  %s\n" "$REBOOT_NEEDED"
+            if [[ "$ERROR_COUNT" -eq 0 && "$WARN_COUNT" -eq 0 && "$final_rc" -eq 0 ]]; then
+                printf "  Status:         Everything updated with zero errors and zero warnings.\n"
+            elif [[ "$final_rc" -ne 0 ]]; then
+                printf "  Status:         Script exited early before completion (see entries above).\n"
+            else
+                printf "  Status:         Finished with issues (see entries above).\n"
+            fi
+            printf "================================================================================\n"
+        } >> "$ERROR_LOG"
+    fi
+}
+
+cleanup_and_finish() {
+    local final_rc=$?
+    [[ -n "$SUDO_KEEPALIVE_PID" ]] && kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    write_log_summary "$final_rc"
+    if [[ "$LOG_INITIALIZED" == true ]]; then
+        printf "\n${BLUE}[LOG ]${NC} Report saved to: %s (errors: %s, warnings: %s)\n" \
+            "$ERROR_LOG" "$ERROR_COUNT" "$WARN_COUNT"
+    fi
+}
+trap cleanup_and_finish EXIT
+
+# ---------------------------
+# START
+# ---------------------------
+init_error_log
+
+info "Requesting sudo privileges for the update run..."
+if ! sudo -v; then
+    log_issue "ERROR" "sudo -v" "$?" \
+        "Could not acquire sudo privileges (wrong password or cancelled)." \
+        "Re-run 'update-all' and enter your password correctly."
+    exit 1
+fi
+while true; do sudo -n true; sleep 50; kill -0 "$$" 2>/dev/null || exit; done &
+SUDO_KEEPALIVE_PID=$!
+
+# ---------------------------
+# 1. RATE MIRRORS (OPTIONAL)
+# ---------------------------
+if [[ "$DO_RATE_MIRRORS" == true ]]; then
+    section "1. Rate mirrors (cachyos-rate-mirrors)"
+    if command -v cachyos-rate-mirrors >/dev/null 2>&1; then
+        sudo cachyos-rate-mirrors
+        RC=$?
+        if [[ "$RC" -eq 0 ]]; then
+            ok "Mirrors updated."
+        else
+            log_issue "WARN" "sudo cachyos-rate-mirrors" "$RC" \
+                "cachyos-rate-mirrors exited with an error (temporary network or mirror service issue)." \
+                "Retry later with 'sudo cachyos-rate-mirrors'; continuing with current mirrors."
+        fi
+    else
+        log_issue "WARN" "command -v cachyos-rate-mirrors" "1" \
+            "cachyos-rate-mirrors is not installed." \
+            "Install it with: sudo pacman -S cachyos-rate-mirrors"
+    fi
+fi
+
+# ---------------------------
+# 2. PACMAN + AUR (PARU)
+# ---------------------------
+section "System & AUR (paru / pacman)"
+if command -v paru >/dev/null 2>&1; then
+    paru -Syu
+    RC=$?
+    if [[ "$RC" -eq 0 ]]; then
+        ok "Official repositories and AUR updated."
+    else
+        log_issue "ERROR" "paru -Syu" "$RC" \
+            "paru -Syu exited with errors (cancelled, file conflict, locked /var/lib/pacman/db.lck, unreachable mirror, or AUR build failure)." \
+            "Retry with 'paru -Syu' or 'update-all --rate-mirrors'. For a failing AUR package, run 'paru -S <package>' individually."
+    fi
+elif command -v pacman >/dev/null 2>&1; then
+    log_issue "WARN" "command -v paru" "1" \
+        "paru not found; falling back to 'sudo pacman -Syu' (AUR packages will not be updated)." \
+        "Install paru with: sudo pacman -S paru"
+    sudo pacman -Syu
+    RC=$?
+    if [[ "$RC" -eq 0 ]]; then
+        ok "Official repositories updated."
+    else
+        log_issue "ERROR" "sudo pacman -Syu" "$RC" \
+            "pacman -Syu exited with errors (cancelled, conflict, db.lck, or mirror/network issue)." \
+            "Inspect the terminal output or run 'sudo cachyos-rate-mirrors && sudo pacman -Syu'."
+    fi
+else
+    log_issue "ERROR" "command -v paru / pacman" "1" \
+        "Neither paru nor pacman was found in PATH." \
+        "Check PATH with: echo \$PATH"
+fi
+
+# Detect kernel upgrade
+if [[ ! -d "/usr/lib/modules/$RUNNING_KERNEL" ]]; then
+    REBOOT_NEEDED=true
+    log_issue "WARN" "Check /usr/lib/modules/$RUNNING_KERNEL" "0" \
+        "The running kernel ($RUNNING_KERNEL) was upgraded. Rebooting is recommended so new modules load cleanly." \
+        "Run 'systemctl reboot' when convenient."
+fi
+
+# ---------------------------
+# 3. FLATPAK
+# ---------------------------
+section "Flatpak"
+if command -v flatpak >/dev/null 2>&1; then
+    if run_logged "ERROR" \
+        "flatpak update failed (network, disk space, or OSTree issue)." \
+        "Retry 'flatpak update'. If the repo is corrupted, try: sudo flatpak repair" \
+        flatpak update -y; then
+        ok "Flatpaks updated."
+    fi
+
+    if run_logged "WARN" \
+        "Failed to remove unused Flatpak runtimes." \
+        "Retry manually: flatpak uninstall --unused" \
+        flatpak uninstall --unused -y; then
+        ok "Unused runtimes removed."
+    fi
+else
+    log_issue "WARN" "command -v flatpak" "1" \
+        "flatpak is not installed; skipping Flatpak updates." \
+        "Install with: sudo pacman -S flatpak && sudo pacman -D --asexplicit flatpak"
+fi
+
+# ---------------------------
+# 4. UV TOOLS
+# ---------------------------
+section "uv CLI tools"
+if command -v uv >/dev/null 2>&1; then
+    # Do not run 'uv self update' because uv is managed by pacman.
+    if run_logged "ERROR" \
+        "uv tool upgrade --all failed while updating CLI tools (yt-dlp, gallery-dl, instaloader)." \
+        "Check network/PyPI and retry: uv tool upgrade yt-dlp gallery-dl instaloader" \
+        uv tool upgrade --all; then
+        ok "uv tools updated."
+    fi
+
+    if [[ -n "$(uv python list --only-installed 2>/dev/null || true)" ]]; then
+        if run_logged "WARN" \
+            "uv python upgrade reported an issue while checking uv-managed Python installs." \
+            "Inspect installed versions with: uv python list --only-installed" \
+            uv python upgrade; then
+            ok "uv-managed Python versions checked."
+        fi
+    fi
+else
+    log_issue "WARN" "command -v uv" "1" \
+        "uv is not installed; skipping yt-dlp, gallery-dl, and instaloader updates." \
+        "Install with: sudo pacman -S uv"
+fi
+
+# ---------------------------
+# 5. DOCKER IMAGES
+# ---------------------------
+section "Docker (local images)"
+if command -v docker >/dev/null 2>&1; then
+    DOCKER_CMD=()
+    if docker info >/dev/null 2>&1; then
+        DOCKER_CMD=(docker)
+    elif sudo docker info >/dev/null 2>&1; then
+        DOCKER_CMD=(sudo docker)
+    fi
+
+    if [[ "${#DOCKER_CMD[@]}" -gt 0 ]]; then
+        mapfile -t DOCKER_IMAGES < <("${DOCKER_CMD[@]}" images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -v '<none>' | sort -u)
+        if [[ "${#DOCKER_IMAGES[@]}" -gt 0 ]]; then
+            for img in "${DOCKER_IMAGES[@]}"; do
+                info "Pulling image: $img"
+                run_logged "WARN" \
+                    "Could not pull Docker image '$img' (expected for local-only builds without a registry, or network error)." \
+                    "If hosted remotely, check connectivity/login and run: ${DOCKER_CMD[*]} pull $img" \
+                    "${DOCKER_CMD[@]}" pull "$img"
+            done
+            if run_logged "WARN" \
+                "Failed to run 'docker image prune -f' for dangling (<none>) images." \
+                "Check Docker with: ${DOCKER_CMD[*]} images -f dangling=true" \
+                "${DOCKER_CMD[@]}" image prune -f; then
+                ok "Dangling (<none>) images pruned."
+            fi
+            info "Note: recreate running Compose stacks to apply updated images (e.g., cd ~/searxng && docker compose up -d)."
+        else
+            ok "No tagged Docker images found."
+        fi
+    else
+        log_issue "WARN" "docker info" "1" \
+            "Docker daemon is not running or not responding." \
+            "Check with: sudo systemctl status docker.service && sudo journalctl -u docker -n 30"
+    fi
+else
+    log_issue "WARN" "command -v docker" "1" \
+        "docker is not installed; skipping image updates." \
+        "Install with: sudo pacman -S docker docker-compose docker-buildx"
+fi
+
+# ---------------------------
+# 6. TLDR CACHE
+# ---------------------------
+section "tldr cache"
+if command -v tldr >/dev/null 2>&1; then
+    if run_logged "WARN" \
+        "Could not update the tldr cache (temporary network or GitHub error)." \
+        "Retry manually: tldr --update" \
+        tldr --update; then
+        ok "tldr cache updated."
+    fi
+else
+    log_issue "WARN" "command -v tldr" "1" \
+        "tldr is not installed; skipping cache update." \
+        "Install with: sudo pacman -S tealdeer"
+fi
+
+# ---------------------------
+# 7. APPIMAGES (GEAR LEVER - CHECK ONLY)
+# ---------------------------
+section "AppImages (Gear Lever)"
+if command -v flatpak >/dev/null 2>&1 && flatpak info it.mijorus.gearlever >/dev/null 2>&1; then
+    ERR_TMP="$(mktemp)"
+    GEAR_OUT="$(flatpak run it.mijorus.gearlever --list-updates 2>"$ERR_TMP")"
+    GEAR_RC=$?
+    if [[ "$GEAR_RC" -ne 0 ]]; then
+        [[ -s "$ERR_TMP" ]] && cat "$ERR_TMP" >&2
+        log_issue "WARN" "flatpak run it.mijorus.gearlever --list-updates" "$GEAR_RC" \
+            "Could not check AppImage updates via Gear Lever CLI." \
+            "Open Gear Lever manually to inspect updates (e.g., Koharu)." \
+            "$(tail -n 20 "$ERR_TMP" 2>/dev/null)"
+    elif [[ -n "$GEAR_OUT" ]]; then
+        printf "%s\n" "$GEAR_OUT"
+    else
+        ok "No AppImage updates reported by Gear Lever (or no update sources configured)."
+    fi
+    rm -f "$ERR_TMP"
+else
+    info "Gear Lever not detected (skipped)."
+fi
+
+# ---------------------------
+# 8. FIRMWARE (CHECK ONLY)
+# ---------------------------
+section "Firmware (fwupdmgr - check only)"
+if command -v fwupdmgr >/dev/null 2>&1; then
+    fwupdmgr refresh >/dev/null 2>&1 || true
+    FW_OUT="$(fwupdmgr get-updates 2>&1)"
+    FW_RC=$?
+    if [[ "$FW_RC" -eq 0 ]]; then
+        log_issue "WARN" "fwupdmgr get-updates" "0" \
+            "Firmware updates are available (never flashed automatically for safety)." \
+            "Review with 'fwupdmgr get-updates' and apply manually with 'fwupdmgr update'." \
+            "$(printf "%s\n" "$FW_OUT" | tail -n 25)"
+    elif [[ "$FW_RC" -eq 2 ]]; then
+        ok "No firmware updates available."
+    else
+        info "Could not check firmware (exit code $FW_RC)."
+    fi
+else
+    info "fwupdmgr not installed (skipped)."
+fi
+
+# ---------------------------
+# 9. CACHE CLEANUP (OPTIONAL: --clean)
+# ---------------------------
+if [[ "$DO_CLEAN" == true ]]; then
+    section "Optional cache cleanup (--clean)"
+    if command -v paccache >/dev/null 2>&1; then
+        run_logged "WARN" \
+            "paccache -rk2 returned an error while pruning old pacman cache versions." \
+            "Check disk space/permissions and run: sudo paccache -rk2" \
+            sudo paccache -rk2
+        run_logged "WARN" \
+            "paccache -ruk0 returned an error while pruning uninstalled packages from pacman cache." \
+            "Run manually: sudo paccache -ruk0" \
+            sudo paccache -ruk0
+    else
+        log_issue "WARN" "command -v paccache" "1" \
+            "paccache is unavailable for --clean." \
+            "Install 'pacman-contrib': sudo pacman -S pacman-contrib"
+    fi
+
+    if command -v uv >/dev/null 2>&1; then
+        run_logged "WARN" \
+            "uv cache prune returned an error." \
+            "Retry manually: uv cache prune" \
+            uv cache prune
+    fi
+fi
+
+# ---------------------------
+# 10. .pacnew/.pacsave & ORPHANS
+# ---------------------------
+section "Post-update checks"
+if command -v pacdiff >/dev/null 2>&1; then
+    PACNEW_LIST="$(sudo pacdiff -o 2>/dev/null || true)"
+else
+    PACNEW_LIST="$(sudo find /etc -maxdepth 3 \( -name '*.pacnew' -o -name '*.pacsave' \) 2>/dev/null || true)"
+fi
+
+if [[ -n "$PACNEW_LIST" ]]; then
+    log_issue "WARN" "Check .pacnew/.pacsave files" "0" \
+        "Pending .pacnew/.pacsave files detected (e.g., review resolved.conf so NextDNS is preserved)." \
+        "Compare each file with 'sudo pacdiff' or 'diff -u <active> <pacnew>' before deleting." \
+        "$PACNEW_LIST"
+else
+    ok "No pending .pacnew/.pacsave files."
+fi
+
+ORPHANS="$(pacman -Qtdq 2>/dev/null || true)"
+if [[ -n "$ORPHANS" ]]; then
+    info "Orphan packages detected (review before removing with 'sudo pacman -Rns ...'):"
+    printf "  - %s\n" $ORPHANS
+else
+    ok "No orphan packages."
+fi
+
+# ---------------------------
+# SUMMARY
+# ---------------------------
+section "SUMMARY"
+printf "Errors: %s | Warnings: %s\n" "$ERROR_COUNT" "$WARN_COUNT"
+if [[ "$REBOOT_NEEDED" == true ]]; then
+    warn "Kernel was upgraded (running $RUNNING_KERNEL). Reboot recommended."
+fi
+[[ "$ERROR_COUNT" -eq 0 ]] && ok "Update complete." || err "Update finished with errors; review the log."
