@@ -9,6 +9,7 @@
 #   - ~/.config/cachyos-local/fstab.local
 #   - ~/.config/cachyos-local/nextdns.conf
 #   - ~/.config/cachyos-local/network.env
+#   - ~/.config/cachyos-local/gpu.env
 #
 # Error/warning log: ~/Documents/Logs/post_install_errors_YYYYMMDD_HHMMSS.log
 # =============================================================================
@@ -23,6 +24,7 @@ LOCAL_CFG_DIR="${LOCAL_CFG_DIR:-$HOME/.config/cachyos-local}"
 FSTAB_LOCAL_FILE="$LOCAL_CFG_DIR/fstab.local"
 NEXTDNS_FILE="$LOCAL_CFG_DIR/nextdns.conf"
 NETWORK_ENV_FILE="$LOCAL_CFG_DIR/network.env"
+GPU_ENV_FILE="$LOCAL_CFG_DIR/gpu.env"
 
 # Network values (loaded safely from $NETWORK_ENV_FILE; empty = keep DHCP)
 STATIC_IP=""
@@ -30,10 +32,15 @@ STATIC_PREFIX=""
 STATIC_GATEWAY=""
 LAN_SUBNET=""
 
+# GPU compute overrides (loaded safely from $GPU_ENV_FILE; defaults = auto)
+GPU_COMPUTE_STACK="${GPU_COMPUTE_STACK:-auto}"
+HSA_OVERRIDE_CFG="${HSA_OVERRIDE_GFX_VERSION:-auto}"
+
 # Night Light color temperature (2700 K: balanced circadian comfort & color accuracy)
 NIGHT_LIGHT_TEMP="2700"
 
 # Official pacman packages (cachyos / core / extra / multilib)
+# - GPU compute SDKs (ROCm or CUDA) are installed dynamically in Section 7.
 # - mangohud is pulled automatically as a dependency of goverlay.
 # - nvtop is pulled automatically as a dependency of mission-center.
 # - opencode is pulled automatically as a dependency of opencode-desktop.
@@ -92,14 +99,12 @@ PACMAN_PACKAGES=(
     krita
     qbittorrent
 
-    # Development / Containers / AI / ROCm
+    # Development / Containers / AI
     docker
     docker-compose
     docker-buildx
     python-pip
     jdk-openjdk
-    rocm-hip-sdk
-    rocm-opencl-sdk
     uv
     zed
     opencode-desktop
@@ -254,6 +259,9 @@ REPO_DIR=""
 TMP_REPO_DIR=""
 CLONED_TEMP_REPO=false
 DISPLAY_HOST_IP="<YOUR_IP>"
+SELECTED_GPU_STACK="none"
+DETECTED_AMD_GFX=""
+APPLIED_HSA_OVERRIDE="none"
 SCRIPT_START="$(date '+%Y-%m-%d %H:%M:%S')"
 
 info() { printf "${BLUE}[INFO]${NC} %s\n" "$*"; }
@@ -352,6 +360,8 @@ write_log_summary() {
             printf "  LOG SUMMARY\n"
             printf "  Finished:       %s\n" "$(date '+%Y-%m-%d %H:%M:%S')"
             printf "  Final code:     %s\n" "$final_rc"
+            printf "  GPU stack:      %s (AMD gfx: %s | HSA override: %s)\n" \
+                "$SELECTED_GPU_STACK" "${DETECTED_AMD_GFX:-n/a}" "$APPLIED_HSA_OVERRIDE"
             printf "  Total errors:   %s\n" "$ERROR_COUNT"
             printf "  Total warnings: %s\n" "$WARN_COUNT"
             if [[ "$ERROR_COUNT" -eq 0 && "$WARN_COUNT" -eq 0 && "$final_rc" -eq 0 ]]; then
@@ -418,23 +428,20 @@ ensure_repo() {
     return 1
 }
 
-# Safely parse allowed keys from ~/.config/cachyos-local/network.env without sourcing/eval
-load_network_env() {
+# Safely parse allowed keys from a simple KEY=VALUE file (no source/eval)
+load_kv_file() {
     local file="$1"
+    shift
     [[ -f "$file" ]] || return 1
 
+    local allowed=" $* "
     local raw_line key val
     while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
         raw_line="${raw_line%$'\r'}"
-        # Skip comments and blank lines
         [[ "$raw_line" =~ ^[[:space:]]*(#|$) ]] && continue
         [[ "$raw_line" == *"="* ]] || continue
-        key="${raw_line%%=*}"
-        val="${raw_line#*=}"
-        # Trim whitespace around key and value
-        key="$(printf "%s" "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-        val="$(printf "%s" "$val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-        # Strip optional inline comment and matching outer quotes
+        key="$(printf "%s" "${raw_line%%=*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        val="$(printf "%s" "${raw_line#*=}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         if [[ "$val" =~ ^\"([^\"]*)\" ]]; then
             val="${BASH_REMATCH[1]}"
         elif [[ "$val" =~ ^\'([^\']*)\' ]]; then
@@ -443,23 +450,23 @@ load_network_env() {
             val="${val%%#*}"
             val="$(printf "%s" "$val" | sed 's/[[:space:]]*$//')"
         fi
+        [[ "$allowed" == *" $key "* ]] || continue
         case "$key" in
-            STATIC_IP)      STATIC_IP="$val" ;;
-            STATIC_PREFIX)  STATIC_PREFIX="$val" ;;
-            STATIC_GATEWAY) STATIC_GATEWAY="$val" ;;
-            LAN_SUBNET)     LAN_SUBNET="$val" ;;
+            STATIC_IP)                STATIC_IP="$val" ;;
+            STATIC_PREFIX)            STATIC_PREFIX="$val" ;;
+            STATIC_GATEWAY)           STATIC_GATEWAY="$val" ;;
+            LAN_SUBNET)               LAN_SUBNET="$val" ;;
+            GPU_COMPUTE_STACK)        GPU_COMPUTE_STACK="$val" ;;
+            HSA_OVERRIDE_GFX_VERSION) HSA_OVERRIDE_CFG="$val" ;;
         esac
     done < "$file"
     return 0
 }
 
 compute_cidr_from_ip() {
-    local ip="$1"
-    local prefix="$2"
-    python3 - "$ip" "$prefix" <<'PYEOF' 2>/dev/null
+    python3 - "$1" "$2" <<'PYEOF' 2>/dev/null
 import ipaddress, sys
-net = ipaddress.ip_network(f"{sys.argv[1]}/{sys.argv[2]}", strict=False)
-print(str(net))
+print(str(ipaddress.ip_network(f"{sys.argv[1]}/{sys.argv[2]}", strict=False)))
 PYEOF
 }
 
@@ -480,13 +487,150 @@ try:
     for line in addr_out.splitlines():
         line = line.strip()
         if line.startswith("inet "):
-            cidr = line.split()[1]
-            iface = ipaddress.ip_interface(cidr)
+            iface = ipaddress.ip_interface(line.split()[1])
             print(f"{iface.ip}|{iface.network}")
             raise SystemExit(0)
 except Exception:
     pass
 raise SystemExit(1)
+PYEOF
+}
+
+# Set or remove a key in /etc/environment cleanly (only writes & backs up when changed)
+update_etc_environment() {
+    local target_key="$1"
+    local target_val="$2"   # Empty string = remove key
+    local env_file="/etc/environment"
+    local err_tmp rc result
+
+    err_tmp="$(mktemp)"
+    result="$(sudo python3 - "$env_file" "$target_key" "$target_val" <<'PYEOF' 2>"$err_tmp"
+import datetime, os, re, shutil, sys
+
+path, key, val = sys.argv[1], sys.argv[2], sys.argv[3]
+exists = os.path.exists(path)
+orig_lines = []
+if exists:
+    with open(path, "r", encoding="utf-8") as f:
+        orig_lines = f.read().splitlines()
+
+new_lines = []
+found = False
+for line in orig_lines:
+    if re.match(rf"^\s*{re.escape(key)}\s*=", line):
+        if val and not found:
+            new_lines.append(f"{key}={val}")
+            found = True
+        # Skip duplicates or remove when val == ""
+    else:
+        new_lines.append(line)
+
+if val and not found:
+    new_lines.append(f"{key}={val}")
+
+if new_lines == orig_lines:
+    print("UNCHANGED")
+    raise SystemExit(0)
+
+if exists:
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    shutil.copy2(path, f"{path}.bak.{ts}")
+
+with open(path, "w", encoding="utf-8") as f:
+    if new_lines:
+        f.write("\n".join(new_lines) + "\n")
+    else:
+        f.write("")
+
+print("UPDATED" if val else "REMOVED")
+PYEOF
+)"
+    rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        [[ -s "$err_tmp" ]] && cat "$err_tmp" >&2
+        log_issue "ERROR" "update_etc_environment $target_key" "$rc" \
+            "Failed to update '$target_key' in $env_file." \
+            "Edit $env_file manually with sudo nano $env_file." \
+            "$(tail -n 20 "$err_tmp" 2>/dev/null)"
+        rm -f "$err_tmp"
+        return 1
+    fi
+    rm -f "$err_tmp"
+
+    case "$result" in
+        UPDATED)   ok "Set $target_key=$target_val in $env_file (takes full effect after reboot)." ;;
+        REMOVED)   ok "Removed obsolete $target_key from $env_file (takes full effect after reboot)." ;;
+        UNCHANGED)
+            if [[ -n "$target_val" ]]; then
+                ok "$target_key=$target_val is already set in $env_file."
+            else
+                ok "$target_key is not present in $env_file (nothing to remove)."
+            fi
+            ;;
+    esac
+    return 0
+}
+
+# Detect PCI display vendors and best AMD KFD gfx target (prefers discrete GPU with largest VRAM)
+detect_gpu_info() {
+    python3 - <<'PYEOF'
+import glob, os
+
+vendors = set()
+for dev_dir in glob.glob("/sys/bus/pci/devices/*"):
+    cls_file = os.path.join(dev_dir, "class")
+    ven_file = os.path.join(dev_dir, "vendor")
+    if not (os.path.isfile(cls_file) and os.path.isfile(ven_file)):
+        continue
+    try:
+        cls = open(cls_file, encoding="utf-8").read().strip().lower()
+        ven = open(ven_file, encoding="utf-8").read().strip().lower()
+    except OSError:
+        continue
+    if cls.startswith("0x03"):
+        vendors.add(ven)
+
+has_nvidia = "1" if "0x10de" in vendors else "0"
+has_amd    = "1" if "0x1002" in vendors else "0"
+has_intel  = "1" if "0x8086" in vendors else "0"
+
+# Collect AMD KFD GPU nodes and prefer largest dedicated VRAM (then simd_count)
+candidates = []
+for prop_file in sorted(glob.glob("/sys/class/kfd/kfd/topology/nodes/*/properties")):
+    props = {}
+    try:
+        with open(prop_file, encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 2:
+                    props[parts[0]] = parts[1]
+    except OSError:
+        continue
+    ver = int(props.get("gfx_target_version", "0") or "0")
+    if ver <= 0:
+        continue
+    simd = int(props.get("simd_count", "0") or "0")
+    vram = int(props.get("local_mem_size", "0") or "0")
+    render_minor = props.get("drm_render_minor", "")
+    if render_minor:
+        vram_path = f"/sys/class/drm/renderD{render_minor}/device/mem_info_vram_total"
+        if os.path.isfile(vram_path):
+            try:
+                vram = max(vram, int(open(vram_path, encoding="utf-8").read().strip()))
+            except (OSError, ValueError):
+                pass
+    major = ver // 10000
+    minor = (ver // 100) % 100
+    step = ver % 100
+    gfx = f"gfx{major}{minor}{step:x}"
+    candidates.append((vram, simd, gfx))
+
+best_gfx = ""
+if candidates:
+    candidates.sort(reverse=True)
+    best_gfx = candidates[0][2]
+
+print(f"{has_nvidia}|{has_amd}|{has_intel}|{best_gfx}")
 PYEOF
 }
 
@@ -683,22 +827,18 @@ PYEOF
             "Fix the lines listed above (see examples/fstab.local.example) and re-run." \
             "$(tail -n 30 "$PARSE_ERR_TMP" 2>/dev/null)"
     else
-        # Create mountpoint directories before findmnt --verify (decode \040 escaped spaces)
         DECODED_MPS=()
         while IFS= read -r raw_mp || [[ -n "$raw_mp" ]]; do
             [[ -z "$raw_mp" ]] && continue
             decoded_mp="${raw_mp//\\040/ }"
             DECODED_MPS+=("$decoded_mp")
-            if ! run_logged "ERROR" \
+            run_logged "ERROR" \
                 "Could not create mountpoint directory '$decoded_mp'." \
                 "Check parent permissions or run: sudo mkdir -p '$decoded_mp'" \
-                sudo mkdir -p "$decoded_mp"; then
-                continue
-            fi
+                sudo mkdir -p "$decoded_mp" || true
         done < "$MOUNTPOINTS_TMP"
 
         if [[ -s "$NEW_ENTRIES_TMP" ]]; then
-            # Build merged candidate fstab and validate before touching /etc/fstab
             cp /etc/fstab "$MERGED_FSTAB_TMP"
             printf "\n# Local disks from %s\n" "$FSTAB_LOCAL_FILE" >> "$MERGED_FSTAB_TMP"
             cat "$NEW_ENTRIES_TMP" >> "$MERGED_FSTAB_TMP"
@@ -822,68 +962,167 @@ if [[ "${#INSTALLED_EXPLICIT[@]}" -gt 0 ]]; then
     fi
 fi
 
-# Groups required for ROCm access on AMD RX 6600
-if getent group render >/dev/null 2>&1 && getent group video >/dev/null 2>&1; then
-    if run_logged "ERROR" \
-        "Failed to add '$USER_NAME' to 'render' and 'video' groups required by ROCm." \
-        "Run manually: sudo usermod -aG render,video $USER_NAME" \
-        sudo usermod -aG render,video "$USER_NAME"; then
-        ok "User '$USER_NAME' added to render and video groups (ROCm)."
-    fi
-else
-    log_issue "WARN" "getent group render/video" "1" \
-        "'render' or 'video' group does not exist yet; ROCm may lack GPU access." \
-        "Verify rocm-hip-sdk/rocm-opencl-sdk installation and check: getent group render video"
-fi
-
 # ---------------------------
-# 7. ROCM RX 6600 OVERRIDE
+# 7. AUTO-DETECT GPU & CONFIGURE COMPUTE STACK (ROCm / CUDA / HSA OVERRIDE)
 # ---------------------------
-section "7. Configure HSA_OVERRIDE_GFX_VERSION=10.3.0 for ROCm"
-ENV_FILE="/etc/environment"
-[[ -f "$ENV_FILE" ]] && sudo cp "$ENV_FILE" "${ENV_FILE}.bak.$(date +%Y%m%d_%H%M%S)"
-ERR_TMP="$(mktemp)"
-sudo python3 - "$ENV_FILE" <<'PYEOF' 2>"$ERR_TMP"
-import os
-import re
-import sys
+section "7. Detect GPU and configure compute stack (ROCm / CUDA)"
+load_kv_file "$GPU_ENV_FILE" GPU_COMPUTE_STACK HSA_OVERRIDE_GFX_VERSION || true
+GPU_COMPUTE_STACK="${GPU_COMPUTE_STACK,,}"
+HSA_OVERRIDE_CFG="${HSA_OVERRIDE_CFG,,}"
 
-path = sys.argv[1]
-target_key = "HSA_OVERRIDE_GFX_VERSION"
-target_line = f"{target_key}=10.3.0"
+GPU_INFO="$(detect_gpu_info)"
+IFS='|' read -r HAS_NVIDIA HAS_AMD HAS_INTEL DETECTED_AMD_GFX <<< "$GPU_INFO"
+info "Detected PCI display vendors -> NVIDIA=$HAS_NVIDIA | AMD=$HAS_AMD (best KFD target: ${DETECTED_AMD_GFX:-none}) | Intel=$HAS_INTEL"
 
-lines = []
-if os.path.exists(path):
-    with open(path, "r", encoding="utf-8") as f:
-        lines = f.read().splitlines()
+case "$GPU_COMPUTE_STACK" in
+    auto|"")
+        if [[ "$HAS_NVIDIA" == "1" ]]; then
+            SELECTED_GPU_STACK="cuda"
+        elif [[ "$HAS_AMD" == "1" ]]; then
+            SELECTED_GPU_STACK="rocm"
+        else
+            SELECTED_GPU_STACK="none"
+        fi
+        ;;
+    rocm|cuda|none)
+        SELECTED_GPU_STACK="$GPU_COMPUTE_STACK"
+        info "GPU compute stack overridden by config/env: $SELECTED_GPU_STACK"
+        ;;
+    *)
+        log_issue "WARN" "Validate GPU_COMPUTE_STACK" "1" \
+            "Invalid GPU_COMPUTE_STACK='$GPU_COMPUTE_STACK'; falling back to auto-detection." \
+            "Use one of: auto | rocm | cuda | none in $GPU_ENV_FILE."
+        if [[ "$HAS_NVIDIA" == "1" ]]; then
+            SELECTED_GPU_STACK="cuda"
+        elif [[ "$HAS_AMD" == "1" ]]; then
+            SELECTED_GPU_STACK="rocm"
+        else
+            SELECTED_GPU_STACK="none"
+        fi
+        ;;
+esac
 
-replaced = False
-new_lines = []
-for line in lines:
-    if re.match(rf"^\s*{target_key}\s*=", line):
-        if not replaced:
-            new_lines.append(target_line)
-            replaced = True
-    else:
-        new_lines.append(line)
+DESIRED_HSA_OVERRIDE=""
 
-if not replaced:
-    new_lines.append(target_line)
+case "$SELECTED_GPU_STACK" in
+    cuda)
+        info "NVIDIA GPU selected -> installing CUDA toolkit (leaving kernel driver to CachyOS chwd)..."
+        # Note: Arch 'cuda' automatically depends on 'opencl-nvidia'.
+        # Install 'cudnn' manually if you run PyTorch/ONNX workloads: sudo pacman -S cudnn
+        sudo pacman -S --needed cuda
+        RC=$?
+        if [[ "$RC" -eq 0 ]]; then
+            sudo pacman -D --asexplicit cuda >/dev/null 2>&1 || true
+            ok "CUDA toolkit installed (PATH is exported via /etc/profile.d/cuda.sh after reboot)."
+        else
+            log_issue "ERROR" "sudo pacman -S --needed cuda" "$RC" \
+                "Failed to install the CUDA toolkit." \
+                "Check free disk space ('cuda' is ~6 GB installed) and retry: sudo pacman -S --needed cuda"
+        fi
 
-with open(path, "w", encoding="utf-8") as f:
-    f.write("\n".join(new_lines) + "\n")
-PYEOF
-RC=$?
-if [[ "$RC" -eq 0 ]]; then
-    ok "HSA_OVERRIDE_GFX_VERSION=10.3.0 set in $ENV_FILE (active after reboot)."
-else
-    [[ -s "$ERR_TMP" ]] && cat "$ERR_TMP" >&2
-    log_issue "ERROR" "python3 update /etc/environment" "$RC" \
-        "Failed to write HSA_OVERRIDE_GFX_VERSION=10.3.0 into /etc/environment." \
-        "Add it manually: echo 'HSA_OVERRIDE_GFX_VERSION=10.3.0' | sudo tee -a /etc/environment" \
-        "$(tail -n 30 "$ERR_TMP" 2>/dev/null)"
-fi
-rm -f "$ERR_TMP"
+        if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi >/dev/null 2>&1; then
+            log_issue "WARN" "nvidia-smi" "1" \
+                "NVIDIA kernel driver does not appear active yet (nvidia-smi failed)." \
+                "On CachyOS, install/repair drivers via chwd (e.g., check 'chwd --list-installed' and CachyOS Wiki)."
+        else
+            ok "NVIDIA driver active: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | head -n 1)"
+        fi
+
+        # NVIDIA never needs HSA_OVERRIDE_GFX_VERSION; remove if left over from an AMD GPU
+        update_etc_environment "HSA_OVERRIDE_GFX_VERSION" ""
+        APPLIED_HSA_OVERRIDE="none"
+        ;;
+
+    rocm)
+        info "AMD GPU selected -> installing ROCm HIP & OpenCL SDKs..."
+        ROCM_PKGS=(rocm-hip-sdk rocm-opencl-sdk)
+        sudo pacman -S --needed "${ROCM_PKGS[@]}"
+        RC=$?
+        if [[ "$RC" -eq 0 ]]; then
+            sudo pacman -D --asexplicit "${ROCM_PKGS[@]}" >/dev/null 2>&1 || true
+            ok "ROCm SDKs installed."
+        else
+            log_issue "ERROR" "sudo pacman -S --needed ${ROCM_PKGS[*]}" "$RC" \
+                "Failed to install ROCm packages." \
+                "Check free disk space ('df -h /') and retry: sudo pacman -S --needed rocm-hip-sdk rocm-opencl-sdk"
+        fi
+
+        if getent group render >/dev/null 2>&1 && getent group video >/dev/null 2>&1; then
+            if run_logged "ERROR" \
+                "Failed to add '$USER_NAME' to 'render' and 'video' groups required by ROCm." \
+                "Run manually: sudo usermod -aG render,video $USER_NAME" \
+                sudo usermod -aG render,video "$USER_NAME"; then
+                ok "User '$USER_NAME' added to render and video groups (ROCm)."
+            fi
+        else
+            log_issue "WARN" "getent group render/video" "1" \
+                "'render' or 'video' group does not exist yet; ROCm may lack GPU access." \
+                "Verify rocm-hip-sdk installation and check: getent group render video"
+        fi
+
+        # Fallback to rocminfo if KFD topology didn't yield a gfx target
+        if [[ -z "$DETECTED_AMD_GFX" ]] && command -v rocminfo >/dev/null 2>&1; then
+            DETECTED_AMD_GFX="$(rocminfo 2>/dev/null | awk '/^[[:space:]]*Name:[[:space:]]*gfx/ {print $2; exit}')"
+        fi
+
+        if [[ "$HSA_OVERRIDE_CFG" == "none" || "$HSA_OVERRIDE_CFG" == "unset" ]]; then
+            DESIRED_HSA_OVERRIDE=""
+            info "HSA_OVERRIDE_GFX_VERSION disabled explicitly via gpu.env/env."
+        elif [[ "$HSA_OVERRIDE_CFG" != "auto" && -n "$HSA_OVERRIDE_CFG" ]]; then
+            if [[ "$HSA_OVERRIDE_CFG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                DESIRED_HSA_OVERRIDE="$HSA_OVERRIDE_CFG"
+                info "HSA_OVERRIDE_GFX_VERSION forced via gpu.env/env: $DESIRED_HSA_OVERRIDE"
+            else
+                log_issue "WARN" "Validate HSA_OVERRIDE_GFX_VERSION" "1" \
+                    "Invalid HSA_OVERRIDE_GFX_VERSION='$HSA_OVERRIDE_CFG' (expected X.Y.Z, auto, or none); ignoring." \
+                    "Use format like 10.3.0 in $GPU_ENV_FILE."
+            fi
+        else
+            case "$DETECTED_AMD_GFX" in
+                # RDNA2 variants missing from AMD's official matrix / upstream MIOpen/PyTorch wheels
+                gfx1031|gfx1032|gfx1033|gfx1034|gfx1035|gfx1036)
+                    DESIRED_HSA_OVERRIDE="10.3.0"
+                    info "Detected $DETECTED_AMD_GFX -> setting HSA_OVERRIDE_GFX_VERSION=10.3.0 for broad ROCm/MIOpen compatibility."
+                    ;;
+                # Officially supported targets in ROCm 10.2: no override (overrides can break these!)
+                gfx1030|gfx1100|gfx1101|gfx1102|gfx1103|gfx1150|gfx1151|gfx1152|gfx1200|gfx1201|gfx908|gfx90a|gfx942|gfx950)
+                    DESIRED_HSA_OVERRIDE=""
+                    info "Detected natively supported target '$DETECTED_AMD_GFX' -> no HSA_OVERRIDE_GFX_VERSION needed."
+                    ;;
+                # Older architectures where HSA_OVERRIDE_GFX_VERSION is unreliable on modern ROCm
+                gfx1010|gfx1011|gfx1012|gfx900|gfx902|gfx906|gfx90c|gfx803)
+                    DESIRED_HSA_OVERRIDE=""
+                    log_issue "WARN" "ROCm architecture check ($DETECTED_AMD_GFX)" "0" \
+                        "AMD target '$DETECTED_AMD_GFX' is not reliably supported via HSA_OVERRIDE_GFX_VERSION on modern ROCm." \
+                        "No override was set; prefer Vulkan backends (e.g., llama.cpp/Ollama Vulkan) for AI workloads."
+                    ;;
+                "")
+                    DESIRED_HSA_OVERRIDE=""
+                    log_issue "WARN" "AMD gfx target detection" "1" \
+                        "Could not detect an AMD gfx target from KFD or rocminfo; not setting HSA_OVERRIDE_GFX_VERSION." \
+                        "Check 'rocminfo | grep gfx' after reboot, or force a value in $GPU_ENV_FILE."
+                    ;;
+                *)
+                    DESIRED_HSA_OVERRIDE=""
+                    info "Unknown/new AMD target '$DETECTED_AMD_GFX' -> leaving HSA_OVERRIDE_GFX_VERSION unset to avoid breaking native support."
+                    ;;
+            esac
+        fi
+
+        update_etc_environment "HSA_OVERRIDE_GFX_VERSION" "$DESIRED_HSA_OVERRIDE"
+        APPLIED_HSA_OVERRIDE="${DESIRED_HSA_OVERRIDE:-none}"
+        ;;
+
+    none)
+        if [[ "$HAS_INTEL" == "1" ]]; then
+            info "Intel GPU detected -> skipping ROCm and CUDA (install intel-compute-runtime if needed)."
+        else
+            info "No AMD/NVIDIA compute GPU selected -> skipping ROCm and CUDA."
+        fi
+        update_etc_environment "HSA_OVERRIDE_GFX_VERSION" ""
+        APPLIED_HSA_OVERRIDE="none"
+        ;;
+esac
 
 # ---------------------------
 # 8. ENABLE DOCKER ON BOOT
@@ -1321,7 +1560,6 @@ NEXTDNS_CONFIGURED=false
 NEXTDNS_LINES=""
 
 if [[ -f "$NEXTDNS_FILE" ]]; then
-    # Normalize CRLF line endings and drop any redundant [Resolve] header line
     NEXTDNS_LINES="$(tr -d '\r' < "$NEXTDNS_FILE" | sed '/^[[:space:]]*\[Resolve\][[:space:]]*$/d')"
     if grep -qE '^[[:space:]]*DNS=' <<< "$NEXTDNS_LINES"; then
         NEXTDNS_CONFIGURED=true
@@ -1421,7 +1659,7 @@ fi
 section "19. Configure network settings"
 USE_STATIC_IP=false
 
-if load_network_env "$NETWORK_ENV_FILE"; then
+if load_kv_file "$NETWORK_ENV_FILE" STATIC_IP STATIC_PREFIX STATIC_GATEWAY LAN_SUBNET; then
     if [[ -n "$STATIC_IP" ]]; then
         if [[ -z "$STATIC_PREFIX" || -z "$STATIC_GATEWAY" ]]; then
             log_issue "ERROR" "Validate $NETWORK_ENV_FILE" "1" \
@@ -1500,7 +1738,6 @@ else
         "Check with: systemctl status NetworkManager"
 fi
 
-# Auto-detect active LAN subnet and host IP if not provided by network.env
 if [[ -z "$LAN_SUBNET" || "$DISPLAY_HOST_IP" == "<YOUR_IP>" ]]; then
     DETECTED_NET="$(detect_active_ipv4_info || true)"
     if [[ -n "$DETECTED_NET" ]]; then
@@ -1732,15 +1969,23 @@ fi
 # FINAL SUMMARY
 # ---------------------------
 section "FINAL SUMMARY"
+if [[ "$SELECTED_GPU_STACK" == "rocm" ]]; then
+    GPU_VERIFY_CMD="echo \$HSA_OVERRIDE_GFX_VERSION && rocminfo | grep -E 'Name:|gfx'"
+elif [[ "$SELECTED_GPU_STACK" == "cuda" ]]; then
+    GPU_VERIFY_CMD="nvidia-smi && nvcc --version"
+else
+    GPU_VERIFY_CMD="(no ROCm/CUDA stack selected)"
+fi
+
 cat <<EOF
 1. Reboot your system to fully apply:
    - bash (/usr/bin/bash) as the default login shell session-wide.
-   - 'render' and 'video' groups + HSA_OVERRIDE_GFX_VERSION=10.3.0 (/etc/environment).
+   - GPU stack (${SELECTED_GPU_STACK}, HSA override: ${APPLIED_HSA_OVERRIDE}) & groups.
    - 'docker' group (run docker / docker compose without sudo).
    - GNOME extensions (AppIndicator & GSConnect), Flatpak menu entries, and hidden icons.
-2. Verify Docker, ROCm, UFW, DNS, and extensions after reboot:
+2. Verify GPU, Docker, UFW, DNS, and extensions after reboot:
+   ${GPU_VERIFY_CMD}
    docker info && docker compose version
-   echo \$HSA_OVERRIDE_GFX_VERSION && rocminfo | grep -E "Name:|gfx"
    sudo ufw status verbose && sudo iptables -L DOCKER-USER -n -v
    resolvectl status
    gnome-extensions list --enabled
