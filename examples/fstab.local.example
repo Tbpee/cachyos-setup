@@ -1,0 +1,10 @@
+# Copy to ~/.config/cachyos-local/fstab.local and add your own fstab(5) lines.
+# Mount point directories are created automatically before validation & mounting.
+# Tip: find your UUIDs with `lsblk -f` and your UID/GID with `id -u` / `id -g`.
+# Use `nofail` on secondary drives so a disconnected disk never blocks boot.
+#
+# Example NTFS data drive:
+# UUID=YOUR-NTFS-UUID /mnt/Storage ntfs3 rw,uid=1000,gid=1000,umask=000,iocharset=utf8,exec,nofail,x-gvfs-show 0 0
+#
+# Example ext4 secondary drive:
+# UUID=YOUR-EXT4-UUID /mnt/Games ext4 defaults,noatime,nofail 0 2

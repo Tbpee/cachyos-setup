@@ -2,10 +2,14 @@
 # =============================================================================
 # Automated Post-Install Script for CachyOS (GNOME - English USA)
 # Repo: https://github.com/Tbpee/cachyos-setup
-# Reference hardware: Ryzen 5 5600 | RX 6600 (ROCm) | 32 GB DDR4 RAM
 #
 # Run as your regular user (DO NOT use sudo) inside an active GNOME session.
-# Optional non-interactive UUID: STORAGE_UUID=XXXX ./post_install_cachyos.sh
+# Optional machine-specific configs live in ~/.config/cachyos-local/
+# (see examples/ in this repository):
+#   - ~/.config/cachyos-local/fstab.local
+#   - ~/.config/cachyos-local/nextdns.conf
+#   - ~/.config/cachyos-local/network.env
+#
 # Error/warning log: ~/Documents/Logs/post_install_errors_YYYYMMDD_HHMMSS.log
 # =============================================================================
 
@@ -15,15 +19,16 @@ set -uo pipefail
 # CONFIGURABLE VARIABLES
 # ---------------------------
 REPO_URL="https://github.com/Tbpee/cachyos-setup.git"
-STORAGE_UUID="${STORAGE_UUID:-}"   # Leave empty for Option B (env var or interactive prompt)
-STORAGE_MOUNT="/mnt/Almacenamiento"
-NEXTDNS_FILE="$STORAGE_MOUNT/nextdns"
+LOCAL_CFG_DIR="${LOCAL_CFG_DIR:-$HOME/.config/cachyos-local}"
+FSTAB_LOCAL_FILE="$LOCAL_CFG_DIR/fstab.local"
+NEXTDNS_FILE="$LOCAL_CFG_DIR/nextdns.conf"
+NETWORK_ENV_FILE="$LOCAL_CFG_DIR/network.env"
 
-# Local network (/24, gateway 192.168.100.1)
-STATIC_IP="192.168.100.99"
-STATIC_PREFIX="24"
-STATIC_GATEWAY="192.168.100.1"
-LAN_SUBNET="192.168.100.0/24"
+# Network values (loaded safely from $NETWORK_ENV_FILE; empty = keep DHCP)
+STATIC_IP=""
+STATIC_PREFIX=""
+STATIC_GATEWAY=""
+LAN_SUBNET=""
 
 # Night Light color temperature (2700 K: balanced circadian comfort & color accuracy)
 NIGHT_LIGHT_TEMP="2700"
@@ -248,6 +253,7 @@ SUDO_KEEPALIVE_PID=""
 REPO_DIR=""
 TMP_REPO_DIR=""
 CLONED_TEMP_REPO=false
+DISPLAY_HOST_IP="<YOUR_IP>"
 SCRIPT_START="$(date '+%Y-%m-%d %H:%M:%S')"
 
 info() { printf "${BLUE}[INFO]${NC} %s\n" "$*"; }
@@ -267,10 +273,11 @@ init_error_log() {
         cat <<EOF > "$ERROR_LOG"
 ================================================================================
   ERROR & WARNING LOG - CACHYOS POST-INSTALL
-  Started: $SCRIPT_START
-  User:    $USER
-  Host:    $(hostname 2>/dev/null || echo "unknown")
-  Repo:    $REPO_URL
+  Started:      $SCRIPT_START
+  User:         $USER
+  Host:         $(hostname 2>/dev/null || echo "unknown")
+  Repo:         $REPO_URL
+  Local config: $LOCAL_CFG_DIR
 ================================================================================
 
 EOF
@@ -411,6 +418,78 @@ ensure_repo() {
     return 1
 }
 
+# Safely parse allowed keys from ~/.config/cachyos-local/network.env without sourcing/eval
+load_network_env() {
+    local file="$1"
+    [[ -f "$file" ]] || return 1
+
+    local raw_line key val
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        raw_line="${raw_line%$'\r'}"
+        # Skip comments and blank lines
+        [[ "$raw_line" =~ ^[[:space:]]*(#|$) ]] && continue
+        [[ "$raw_line" == *"="* ]] || continue
+        key="${raw_line%%=*}"
+        val="${raw_line#*=}"
+        # Trim whitespace around key and value
+        key="$(printf "%s" "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        val="$(printf "%s" "$val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        # Strip optional inline comment and matching outer quotes
+        if [[ "$val" =~ ^\"([^\"]*)\" ]]; then
+            val="${BASH_REMATCH[1]}"
+        elif [[ "$val" =~ ^\'([^\']*)\' ]]; then
+            val="${BASH_REMATCH[1]}"
+        else
+            val="${val%%#*}"
+            val="$(printf "%s" "$val" | sed 's/[[:space:]]*$//')"
+        fi
+        case "$key" in
+            STATIC_IP)      STATIC_IP="$val" ;;
+            STATIC_PREFIX)  STATIC_PREFIX="$val" ;;
+            STATIC_GATEWAY) STATIC_GATEWAY="$val" ;;
+            LAN_SUBNET)     LAN_SUBNET="$val" ;;
+        esac
+    done < "$file"
+    return 0
+}
+
+compute_cidr_from_ip() {
+    local ip="$1"
+    local prefix="$2"
+    python3 - "$ip" "$prefix" <<'PYEOF' 2>/dev/null
+import ipaddress, sys
+net = ipaddress.ip_network(f"{sys.argv[1]}/{sys.argv[2]}", strict=False)
+print(str(net))
+PYEOF
+}
+
+detect_active_ipv4_info() {
+    python3 - <<'PYEOF' 2>/dev/null
+import ipaddress, subprocess
+try:
+    route = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True).strip()
+    dev = ""
+    for line in route.splitlines():
+        parts = line.split()
+        if "dev" in parts:
+            dev = parts[parts.index("dev") + 1]
+            break
+    if not dev:
+        raise SystemExit(1)
+    addr_out = subprocess.check_output(["ip", "-4", "addr", "show", "dev", dev], text=True)
+    for line in addr_out.splitlines():
+        line = line.strip()
+        if line.startswith("inet "):
+            cidr = line.split()[1]
+            iface = ipaddress.ip_interface(cidr)
+            print(f"{iface.ip}|{iface.network}")
+            raise SystemExit(0)
+except Exception:
+    pass
+raise SystemExit(1)
+PYEOF
+}
+
 # ---------------------------
 # PRE-FLIGHT CHECKS
 # ---------------------------
@@ -423,8 +502,7 @@ fi
 init_error_log
 
 USER_NAME="$USER"
-USER_UID="$(id -u)"
-USER_GID="$(id -g)"
+info "Local machine config directory: $LOCAL_CFG_DIR"
 
 info "Requesting sudo privileges for system tasks..."
 if ! sudo -v; then
@@ -526,86 +604,154 @@ else
 fi
 
 # ---------------------------
-# 4. CONFIGURE /etc/fstab & MOUNT NTFS STORAGE (OPTION B)
+# 4. CONFIGURE /etc/fstab FROM ~/.config/cachyos-local/fstab.local
 # ---------------------------
-section "4. Configure /etc/fstab and mount NTFS storage partition"
-STORAGE_MOUNTED=false
+section "4. Configure /etc/fstab and mount extra disks"
+if [[ -f "$FSTAB_LOCAL_FILE" ]]; then
+    NEW_ENTRIES_TMP="$(mktemp)"
+    MOUNTPOINTS_TMP="$(mktemp)"
+    MERGED_FSTAB_TMP="$(mktemp)"
+    PARSE_ERR_TMP="$(mktemp)"
 
-if [[ -z "$STORAGE_UUID" ]]; then
-    if [[ -t 0 ]]; then
-        info "Available block devices and UUIDs (lsblk -f):"
-        lsblk -f
-        printf "\n"
-        read -r -p "Enter the NTFS partition UUID to mount at $STORAGE_MOUNT (leave empty to skip): " STORAGE_UUID
-        # Strip leading/trailing whitespace
-        STORAGE_UUID="$(printf "%s" "$STORAGE_UUID" | xargs)"
+    python3 - "$FSTAB_LOCAL_FILE" /etc/fstab "$NEW_ENTRIES_TMP" "$MOUNTPOINTS_TMP" <<'PYEOF' 2>"$PARSE_ERR_TMP"
+import sys
+
+local_path, etc_fstab_path, new_out_path, mp_out_path = sys.argv[1:5]
+
+def parse_fstab_lines(path):
+    entries = []
+    with open(path, "r", encoding="utf-8") as f:
+        for lineno, raw in enumerate(f.read().splitlines(), start=1):
+            stripped = raw.replace("\r", "").strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            fields = stripped.split()
+            entries.append((lineno, stripped, fields))
+    return entries
+
+existing_pairs = set()
+existing_mps = set()
+for _, _, fields in parse_fstab_lines(etc_fstab_path):
+    if len(fields) >= 2:
+        existing_pairs.add((fields[0], fields[1]))
+        if fields[1] not in ("none", "swap"):
+            existing_mps.add(fields[1])
+
+new_lines = []
+mountpoints = []
+errors = []
+
+for lineno, line, fields in parse_fstab_lines(local_path):
+    if len(fields) < 4 or len(fields) > 6:
+        errors.append(f"Line {lineno}: expected 4 to 6 fields (got {len(fields)}): {line}")
+        continue
+    spec, mp, fstype, opts = fields[0], fields[1], fields[2], fields[3]
+    if mp != "none" and not mp.startswith("/"):
+        errors.append(f"Line {lineno}: mountpoint must start with '/' or be 'none': {mp}")
+        continue
+    if (spec, mp) in existing_pairs or (mp not in ("none", "swap") and mp in existing_mps):
+        print(f"SKIP_DUP|{spec} -> {mp}")
+        continue
+    if mp not in ("none", "swap") and "nofail" not in opts.split(",") and mp not in ("/", "/boot", "/boot/efi"):
+        print(f"WARN_NOFAIL|{spec} -> {mp}")
+    new_lines.append(line)
+    if mp not in ("none", "swap"):
+        mountpoints.append(mp)
+    existing_pairs.add((spec, mp))
+    if mp not in ("none", "swap"):
+        existing_mps.add(mp)
+
+if errors:
+    for e in errors:
+        print(e, file=sys.stderr)
+    raise SystemExit(2)
+
+with open(new_out_path, "w", encoding="utf-8") as f:
+    for nl in new_lines:
+        f.write(nl + "\n")
+
+with open(mp_out_path, "w", encoding="utf-8") as f:
+    for mp in mountpoints:
+        f.write(mp + "\n")
+PYEOF
+    PARSE_OUT_RC=$?
+
+    if [[ "$PARSE_OUT_RC" -ne 0 ]]; then
+        [[ -s "$PARSE_ERR_TMP" ]] && cat "$PARSE_ERR_TMP" >&2
+        log_issue "ERROR" "Parse $FSTAB_LOCAL_FILE" "$PARSE_OUT_RC" \
+            "Invalid fstab syntax detected in '$FSTAB_LOCAL_FILE'; /etc/fstab was NOT modified." \
+            "Fix the lines listed above (see examples/fstab.local.example) and re-run." \
+            "$(tail -n 30 "$PARSE_ERR_TMP" 2>/dev/null)"
     else
-        log_issue "WARN" "STORAGE_UUID prompt" "1" \
-            "STORAGE_UUID is empty and stdin is non-interactive; skipping /mnt/Almacenamiento mount and NextDNS file lookup." \
-            "Re-run interactively or pass: STORAGE_UUID=<YOUR_UUID> ./post_install_cachyos.sh"
-    fi
-fi
+        # Create mountpoint directories before findmnt --verify (decode \040 escaped spaces)
+        DECODED_MPS=()
+        while IFS= read -r raw_mp || [[ -n "$raw_mp" ]]; do
+            [[ -z "$raw_mp" ]] && continue
+            decoded_mp="${raw_mp//\\040/ }"
+            DECODED_MPS+=("$decoded_mp")
+            if ! run_logged "ERROR" \
+                "Could not create mountpoint directory '$decoded_mp'." \
+                "Check parent permissions or run: sudo mkdir -p '$decoded_mp'" \
+                sudo mkdir -p "$decoded_mp"; then
+                continue
+            fi
+        done < "$MOUNTPOINTS_TMP"
 
-if [[ -n "$STORAGE_UUID" && ! "$STORAGE_UUID" =~ ^[A-Za-z0-9-]+$ ]]; then
-    log_issue "ERROR" "Validate STORAGE_UUID" "1" \
-        "Invalid UUID format provided: '$STORAGE_UUID'." \
-        "Copy the exact UUID shown by 'lsblk -f' (letters, digits, and hyphens only)."
-    STORAGE_UUID=""
-fi
+        if [[ -s "$NEW_ENTRIES_TMP" ]]; then
+            # Build merged candidate fstab and validate before touching /etc/fstab
+            cp /etc/fstab "$MERGED_FSTAB_TMP"
+            printf "\n# Local disks from %s\n" "$FSTAB_LOCAL_FILE" >> "$MERGED_FSTAB_TMP"
+            cat "$NEW_ENTRIES_TMP" >> "$MERGED_FSTAB_TMP"
 
-if [[ -n "$STORAGE_UUID" ]]; then
-    if ! sudo blkid -U "$STORAGE_UUID" >/dev/null 2>&1; then
-        log_issue "WARN" "blkid -U $STORAGE_UUID" "1" \
-            "UUID '$STORAGE_UUID' was not detected by blkid right now. Adding to /etc/fstab with 'nofail'." \
-            "Verify the partition is connected and check its UUID with: lsblk -f"
-    fi
+            VERIFY_OUT_TMP="$(mktemp)"
+            sudo findmnt --verify --tab-file "$MERGED_FSTAB_TMP" >"$VERIFY_OUT_TMP" 2>&1
+            VERIFY_RC=$?
+            if [[ "$VERIFY_RC" -ne 0 ]]; then
+                cat "$VERIFY_OUT_TMP" >&2
+                log_issue "ERROR" "sudo findmnt --verify --tab-file" "$VERIFY_RC" \
+                    "Validation of merged /etc/fstab failed; /etc/fstab was NOT modified (boot safety guard)." \
+                    "Check UUIDs with 'lsblk -f' and review the lines in '$FSTAB_LOCAL_FILE'." \
+                    "$(tail -n 30 "$VERIFY_OUT_TMP" 2>/dev/null)"
+            else
+                [[ -s "$VERIFY_OUT_TMP" ]] && cat "$VERIFY_OUT_TMP"
+                sudo cp /etc/fstab "/etc/fstab.bak.$(date +%Y%m%d_%H%M%S)"
+                if run_logged "ERROR" \
+                    "Failed to append validated entries to /etc/fstab." \
+                    "Check /etc/fstab.bak.* and sudo write permissions." \
+                    bash -c "printf '\n# Local disks from %s\n' '$FSTAB_LOCAL_FILE' | sudo tee -a /etc/fstab >/dev/null && sudo tee -a /etc/fstab < '$NEW_ENTRIES_TMP' >/dev/null"; then
+                    ok "Validated entries appended to /etc/fstab."
+                fi
+            fi
+            rm -f "$VERIFY_OUT_TMP"
 
-    run_logged "ERROR" \
-        "Could not create mount point $STORAGE_MOUNT." \
-        "Check /mnt permissions or run: sudo mkdir -p $STORAGE_MOUNT" \
-        sudo mkdir -p "$STORAGE_MOUNT"
+            run_logged "WARN" \
+                "systemctl daemon-reload returned an error after editing /etc/fstab." \
+                "Validate syntax with: sudo findmnt --verify --verbose" \
+                sudo systemctl daemon-reload
 
-    FSTAB_LINE="UUID=${STORAGE_UUID} ${STORAGE_MOUNT} ntfs3 rw,uid=${USER_UID},gid=${USER_GID},umask=000,iocharset=utf8,exec,nofail,x-gvfs-show 0 0"
+            run_logged "WARN" \
+                "mount -a failed to mount one or more entries (possible dirty NTFS volume or disconnected drive)." \
+                "Inspect with 'sudo journalctl -xe' and 'lsblk -f'. If dual-booting Windows, disable Fast Startup and shut down Windows fully." \
+                sudo mount -a
 
-    if grep -qE "^[[:space:]]*UUID=${STORAGE_UUID}[[:space:]]" /etc/fstab; then
-        ok "UUID=${STORAGE_UUID} already exists in /etc/fstab."
-    else
-        sudo cp /etc/fstab "/etc/fstab.bak.$(date +%Y%m%d_%H%M%S)"
-        if run_logged "ERROR" \
-            "Could not append the NTFS entry to /etc/fstab." \
-            "Check /etc/fstab.bak.* and sudo write permissions." \
-            bash -c "printf '\n# Storage NTFS partition\n%s\n' '$FSTAB_LINE' | sudo tee -a /etc/fstab >/dev/null"; then
-            ok "Entry added to /etc/fstab."
-        fi
-    fi
-
-    run_logged "WARN" \
-        "systemctl daemon-reload returned an error after editing /etc/fstab." \
-        "Validate syntax with: sudo findmnt --verify --verbose" \
-        sudo systemctl daemon-reload
-
-    run_logged "WARN" \
-        "mount -a failed to mount one or more entries (possible dirty NTFS volume or disconnected drive)." \
-        "Inspect with 'sudo journalctl -xe' and 'lsblk -f'. If dual-booting Windows, disable Fast Startup and shut down Windows fully." \
-        sudo mount -a
-
-    if mountpoint -q "$STORAGE_MOUNT"; then
-        MOUNT_OPTS="$(findmnt -no OPTIONS "$STORAGE_MOUNT")"
-        if [[ "$MOUNT_OPTS" =~ (^|,)rw(,|$) ]]; then
-            ok "Partition mounted at $STORAGE_MOUNT with read/write ($MOUNT_OPTS)."
-            STORAGE_MOUNTED=true
+            for mp in "${DECODED_MPS[@]}"; do
+                if mountpoint -q "$mp"; then
+                    mp_opts="$(findmnt -no OPTIONS "$mp")"
+                    ok "Mounted: $mp ($mp_opts)"
+                else
+                    log_issue "ERROR" "mountpoint -q $mp" "1" \
+                        "Expected mountpoint '$mp' is NOT mounted after mount -a." \
+                        "Check with 'lsblk -f' and 'sudo mount -v \"$mp\"'."
+                fi
+            done
         else
-            log_issue "WARN" "findmnt -no OPTIONS $STORAGE_MOUNT" "1" \
-                "NTFS partition mounted read-only ($MOUNT_OPTS), usually caused by Windows Fast Startup/hibernation." \
-                "Disable Windows Fast Startup, shut down completely, and reboot into CachyOS."
+            ok "No new entries to add from $FSTAB_LOCAL_FILE (already present in /etc/fstab)."
         fi
-    else
-        log_issue "ERROR" "mountpoint -q $STORAGE_MOUNT" "1" \
-            "Partition UUID=$STORAGE_UUID is NOT mounted at $STORAGE_MOUNT." \
-            "Verify the UUID with 'lsblk -f', check ntfs3 with 'lsmod | grep ntfs3', and test 'sudo mount -v $STORAGE_MOUNT'."
     fi
+
+    rm -f "$NEW_ENTRIES_TMP" "$MOUNTPOINTS_TMP" "$MERGED_FSTAB_TMP" "$PARSE_ERR_TMP"
 else
-    info "Skipping /mnt/Almacenamiento mount (no UUID provided)."
+    info "No $FSTAB_LOCAL_FILE found; skipping extra /etc/fstab entries."
 fi
 
 # ---------------------------
@@ -1167,14 +1313,14 @@ else
 fi
 
 # ---------------------------
-# 18. CONFIGURE SYSTEMD-RESOLVED & NEXTDNS (FROM /mnt/Almacenamiento/nextdns)
+# 18. CONFIGURE SYSTEMD-RESOLVED & NEXTDNS (FROM ~/.config/cachyos-local/nextdns.conf)
 # ---------------------------
 section "18. Configure systemd-resolved and NextDNS"
 RESOLVED_CONF="/etc/systemd/resolved.conf"
 NEXTDNS_CONFIGURED=false
 NEXTDNS_LINES=""
 
-if [[ "$STORAGE_MOUNTED" == true && -f "$NEXTDNS_FILE" ]]; then
+if [[ -f "$NEXTDNS_FILE" ]]; then
     # Normalize CRLF line endings and drop any redundant [Resolve] header line
     NEXTDNS_LINES="$(tr -d '\r' < "$NEXTDNS_FILE" | sed '/^[[:space:]]*\[Resolve\][[:space:]]*$/d')"
     if grep -qE '^[[:space:]]*DNS=' <<< "$NEXTDNS_LINES"; then
@@ -1182,12 +1328,10 @@ if [[ "$STORAGE_MOUNTED" == true && -f "$NEXTDNS_FILE" ]]; then
     else
         log_issue "WARN" "Validate $NEXTDNS_FILE" "1" \
             "'$NEXTDNS_FILE' exists, but contains no active (uncommented) 'DNS=' line; leaving router DNS enabled." \
-            "Add your active NextDNS 'DNS=...' line to $NEXTDNS_FILE and re-run this section."
+            "Add your active NextDNS 'DNS=...' line to $NEXTDNS_FILE (see examples/nextdns.conf.example)."
     fi
 else
-    log_issue "WARN" "Read $NEXTDNS_FILE" "1" \
-        "Could not read '$NEXTDNS_FILE' (partition not mounted or file missing); leaving router DNS enabled so internet stays working." \
-        "Create $NEXTDNS_FILE with your NextDNS lines (DNS=..., DNSOverTLS=yes, Domains=~.) and apply them to $RESOLVED_CONF."
+    info "No $NEXTDNS_FILE found; leaving router DNS enabled."
 fi
 
 if [[ "$NEXTDNS_CONFIGURED" == true ]]; then
@@ -1272,35 +1416,82 @@ if [[ "$NEXTDNS_CONFIGURED" == true ]]; then
 fi
 
 # ---------------------------
-# 19. STATIC IP 192.168.100.99/24 (GW 192.168.100.1)
+# 19. NETWORK CONFIG (OPTIONAL STATIC IP FROM ~/.config/cachyos-local/network.env)
 # ---------------------------
-section "19. Configure static IP ${STATIC_IP}/${STATIC_PREFIX}"
+section "19. Configure network settings"
+USE_STATIC_IP=false
+
+if load_network_env "$NETWORK_ENV_FILE"; then
+    if [[ -n "$STATIC_IP" ]]; then
+        if [[ -z "$STATIC_PREFIX" || -z "$STATIC_GATEWAY" ]]; then
+            log_issue "ERROR" "Validate $NETWORK_ENV_FILE" "1" \
+                "STATIC_IP is set in '$NETWORK_ENV_FILE', but STATIC_PREFIX and/or STATIC_GATEWAY are missing; keeping DHCP." \
+                "Set STATIC_IP, STATIC_PREFIX, and STATIC_GATEWAY (see examples/network.env.example)."
+        elif ! [[ "$STATIC_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
+          || ! [[ "$STATIC_GATEWAY" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
+          || ! [[ "$STATIC_PREFIX" =~ ^[0-9]{1,2}$ ]] \
+          || (( STATIC_PREFIX < 1 || STATIC_PREFIX > 32 )); then
+            log_issue "ERROR" "Validate $NETWORK_ENV_FILE" "1" \
+                "Invalid IPv4 format in '$NETWORK_ENV_FILE' ($STATIC_IP/$STATIC_PREFIX, GW $STATIC_GATEWAY); keeping DHCP." \
+                "Fix values in $NETWORK_ENV_FILE (see examples/network.env.example)."
+        else
+            USE_STATIC_IP=true
+            DISPLAY_HOST_IP="$STATIC_IP"
+            if [[ -z "$LAN_SUBNET" ]]; then
+                LAN_SUBNET="$(compute_cidr_from_ip "$STATIC_IP" "$STATIC_PREFIX" || true)"
+            fi
+        fi
+    else
+        info "$NETWORK_ENV_FILE found with no STATIC_IP set; keeping DHCP."
+    fi
+else
+    info "No $NETWORK_ENV_FILE found; keeping DHCP."
+fi
+
+if [[ -n "$LAN_SUBNET" && ! "$LAN_SUBNET" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; then
+    log_issue "WARN" "Validate LAN_SUBNET" "1" \
+        "Invalid LAN_SUBNET format ('$LAN_SUBNET'); falling back to auto-detection." \
+        "Use IPv4 CIDR format such as 192.168.1.0/24 in $NETWORK_ENV_FILE."
+    LAN_SUBNET=""
+fi
+
 if command -v nmcli >/dev/null 2>&1; then
     ACTIVE_CON="$(nmcli -t -f NAME,TYPE,DEVICE connection show --active | awk -F: '$2=="802-3-ethernet" || $2=="802-11-wireless" {print $1; exit}')"
     if [[ -n "$ACTIVE_CON" ]]; then
-        NM_ARGS=(
-            ipv4.method manual
-            ipv4.addresses "${STATIC_IP}/${STATIC_PREFIX}"
-            ipv4.gateway "$STATIC_GATEWAY"
-        )
+        NM_ARGS=()
+        if [[ "$USE_STATIC_IP" == true ]]; then
+            NM_ARGS+=(
+                ipv4.method manual
+                ipv4.addresses "${STATIC_IP}/${STATIC_PREFIX}"
+                ipv4.gateway "$STATIC_GATEWAY"
+            )
+        fi
         if [[ "$NEXTDNS_CONFIGURED" == true ]]; then
             NM_ARGS+=(ipv4.ignore-auto-dns yes)
         fi
 
-        if run_logged "ERROR" \
-            "nmcli failed to modify connection '$ACTIVE_CON' with static IP ${STATIC_IP}/${STATIC_PREFIX}." \
-            "Check connection names with 'nmcli connection show' or set it in GNOME Settings -> Network." \
-            sudo nmcli connection modify "$ACTIVE_CON" "${NM_ARGS[@]}"; then
+        if [[ "${#NM_ARGS[@]}" -gt 0 ]]; then
             if run_logged "ERROR" \
-                "nmcli updated '$ACTIVE_CON' but failed to bring it back up (possible IP conflict on $STATIC_IP)." \
-                "Check 'ip a', 'nmcli device status', and your router DHCP range." \
-                sudo nmcli connection up "$ACTIVE_CON"; then
-                ok "Static IP applied to '$ACTIVE_CON': ${STATIC_IP}/${STATIC_PREFIX} (GW: ${STATIC_GATEWAY})."
+                "nmcli failed to modify connection '$ACTIVE_CON'." \
+                "Check connection names with 'nmcli connection show' or adjust settings in GNOME Settings -> Network." \
+                sudo nmcli connection modify "$ACTIVE_CON" "${NM_ARGS[@]}"; then
+                if run_logged "ERROR" \
+                    "nmcli updated '$ACTIVE_CON' but failed to bring it back up (possible IP conflict)." \
+                    "Check 'ip a', 'nmcli device status', and your router DHCP range." \
+                    sudo nmcli connection up "$ACTIVE_CON"; then
+                    if [[ "$USE_STATIC_IP" == true ]]; then
+                        ok "Static IP applied to '$ACTIVE_CON': ${STATIC_IP}/${STATIC_PREFIX} (GW: ${STATIC_GATEWAY})."
+                    else
+                        ok "Updated '$ACTIVE_CON' to ignore DHCP DNS (using NextDNS over DHCP)."
+                    fi
+                fi
             fi
+        else
+            ok "Keeping default DHCP settings on '$ACTIVE_CON'."
         fi
     else
-        log_issue "ERROR" "nmcli connection show --active" "1" \
-            "No active Ethernet or Wi-Fi connection detected; static IP $STATIC_IP was not applied." \
+        log_issue "WARN" "nmcli connection show --active" "1" \
+            "No active Ethernet or Wi-Fi connection detected; skipped NetworkManager changes." \
             "Connect to your network and check: nmcli connection show"
     fi
 else
@@ -1309,35 +1500,55 @@ else
         "Check with: systemctl status NetworkManager"
 fi
 
+# Auto-detect active LAN subnet and host IP if not provided by network.env
+if [[ -z "$LAN_SUBNET" || "$DISPLAY_HOST_IP" == "<YOUR_IP>" ]]; then
+    DETECTED_NET="$(detect_active_ipv4_info || true)"
+    if [[ -n "$DETECTED_NET" ]]; then
+        DET_IP="${DETECTED_NET%%|*}"
+        DET_SUBNET="${DETECTED_NET##*|}"
+        [[ "$DISPLAY_HOST_IP" == "<YOUR_IP>" && -n "$DET_IP" ]] && DISPLAY_HOST_IP="$DET_IP"
+        if [[ -z "$LAN_SUBNET" && "$DET_SUBNET" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; then
+            LAN_SUBNET="$DET_SUBNET"
+            info "Auto-detected LAN subnet: $LAN_SUBNET (host IP: $DISPLAY_HOST_IP)"
+        fi
+    fi
+fi
+
 # ---------------------------
 # 20. UFW RULES FOR GSCONNECT (1714:1764 TCP/UDP ON LAN)
 # ---------------------------
 section "20. Configure UFW firewall for GSConnect"
 if command -v ufw >/dev/null 2>&1; then
-    run_logged "ERROR" \
-        "Failed to add GSConnect TCP 1714:1764 UFW rule." \
-        "Run manually: sudo ufw allow from $LAN_SUBNET to any port 1714:1764 proto tcp comment 'GSConnect TCP (LAN)'" \
-        sudo ufw allow from "$LAN_SUBNET" to any port 1714:1764 proto tcp comment 'GSConnect TCP (LAN)'
+    if [[ -n "$LAN_SUBNET" ]]; then
+        run_logged "ERROR" \
+            "Failed to add GSConnect TCP 1714:1764 UFW rule." \
+            "Run manually: sudo ufw allow from $LAN_SUBNET to any port 1714:1764 proto tcp comment 'GSConnect TCP (LAN)'" \
+            sudo ufw allow from "$LAN_SUBNET" to any port 1714:1764 proto tcp comment 'GSConnect TCP (LAN)'
 
-    run_logged "ERROR" \
-        "Failed to add GSConnect UDP 1714:1764 UFW rule." \
-        "Run manually: sudo ufw allow from $LAN_SUBNET to any port 1714:1764 proto udp comment 'GSConnect UDP (LAN)'" \
-        sudo ufw allow from "$LAN_SUBNET" to any port 1714:1764 proto udp comment 'GSConnect UDP (LAN)'
+        run_logged "ERROR" \
+            "Failed to add GSConnect UDP 1714:1764 UFW rule." \
+            "Run manually: sudo ufw allow from $LAN_SUBNET to any port 1714:1764 proto udp comment 'GSConnect UDP (LAN)'" \
+            sudo ufw allow from "$LAN_SUBNET" to any port 1714:1764 proto udp comment 'GSConnect UDP (LAN)'
 
-    if sudo ufw status 2>/dev/null | grep -q "Status: active"; then
-        if run_logged "ERROR" \
-            "Failed to reload UFW after adding GSConnect rules." \
-            "Check with: sudo ufw status verbose && sudo ufw reload" \
-            sudo ufw reload; then
-            ok "GSConnect rules (1714:1764 TCP/UDP from $LAN_SUBNET) applied and UFW reloaded."
+        if sudo ufw status 2>/dev/null | grep -q "Status: active"; then
+            if run_logged "ERROR" \
+                "Failed to reload UFW after adding GSConnect rules." \
+                "Check with: sudo ufw status verbose && sudo ufw reload" \
+                sudo ufw reload; then
+                ok "GSConnect rules (1714:1764 TCP/UDP from $LAN_SUBNET) applied and UFW reloaded."
+            fi
+        else
+            ok "GSConnect rules added (UFW is currently inactive; rules will apply once enabled)."
         fi
     else
-        ok "GSConnect rules added (UFW is currently inactive; rules will apply once enabled)."
+        log_issue "WARN" "GSConnect UFW subnet" "1" \
+            "Could not determine LAN_SUBNET; skipped GSConnect UFW rules to avoid exposing ports globally." \
+            "Set LAN_SUBNET in $NETWORK_ENV_FILE or allow your subnet manually: sudo ufw allow from <SUBNET> to any port 1714:1764 proto tcp/udp"
     fi
 else
     log_issue "WARN" "command -v ufw" "1" \
         "ufw is not installed; skipped GSConnect port rules." \
-        "Install ufw if desired and allow 1714:1764 TCP/UDP from $LAN_SUBNET."
+        "Install ufw if desired and allow 1714:1764 TCP/UDP from your LAN subnet."
 fi
 
 # ---------------------------
@@ -1348,8 +1559,8 @@ if ensure_repo && [[ -f "$REPO_DIR/scripts/setup-searxng.sh" ]]; then
     if run_logged "ERROR" \
         "Local SearXNG installation or verification failed via scripts/setup-searxng.sh." \
         "Check 'sudo docker logs searxng' and 'sudo iptables -L DOCKER-USER -n -v', or run: bash '$REPO_DIR/scripts/setup-searxng.sh'" \
-        bash "$REPO_DIR/scripts/setup-searxng.sh"; then
-        ok "Local SearXNG installed and verified (port 8888, localhost/LAN only)."
+        env LAN_SUBNET="$LAN_SUBNET" HOST_IP="$DISPLAY_HOST_IP" bash "$REPO_DIR/scripts/setup-searxng.sh"; then
+        ok "Local SearXNG installed and verified."
     fi
 else
     log_issue "WARN" "Check scripts/setup-searxng.sh" "1" \
@@ -1542,8 +1753,8 @@ cat <<EOF
    Published container ports can bypass UFW's INPUT chain. Bind local-only services
    to 127.0.0.1:PORT:PORT or filter them in /etc/ufw/after.rules (DOCKER-USER).
 6. Local SearXNG:
-   Web:  http://localhost:8888  |  LAN: http://192.168.100.99:8888
-   JSON: http://localhost:8888/search?q=test&format=json
+   Local: http://localhost:8888  |  LAN: http://${DISPLAY_HOST_IP}:8888
+   JSON:  http://localhost:8888/search?q=test&format=json
 7. Future updates:
    Run 'update-all' (or 'update-all --rate-mirrors --clean').
    All logs are saved under ~/Documents/Logs/.

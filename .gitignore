@@ -7,3 +7,5 @@
 **/cookies*.txt
 **/session-*
 **/archive.txt
+nextdns.conf
+fstab.local

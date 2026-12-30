@@ -1,0 +1,7 @@
+# Copy to ~/.config/cachyos-local/nextdns.conf and replace <YOUR_ID>.
+# Recommended permissions: chmod 600 ~/.config/cachyos-local/nextdns.conf
+#
+# Do NOT commit your real nextdns.conf to a public repository.
+DNS=45.90.28.0#<YOUR_ID>.dns.nextdns.io 45.90.30.0#<YOUR_ID>.dns.nextdns.io
+DNSOverTLS=yes
+Domains=~.
